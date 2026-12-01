@@ -1,6 +1,6 @@
 # Mapping Applications to Heterogeneous Systems
 
-## mpibind 
+## Automatic Affinity with mpibind
 
 * [Slurm Plugin and User Options](https://github.com/LLNL/mpibind/blob/master/slurm/README.md)
 * [Slurm Tutorial](https://github.com/LLNL/mpibind/blob/master/tutorials/main/module2.md)
@@ -9,7 +9,24 @@
 * [Flux Tutorial](https://github.com/LLNL/mpibind/blob/master/tutorials/flux/module2.md)
 
 
-## Conference Tutorials
+## Tutorials and Workshops
+
+[Mapping Applications to HPC Systems: An Introduction to
+Supercomputing](https://github.com/llnl/mpibind/blob/master/tutorials/ictp26/README.md)
+* 6th Tutorial on Mapping and Affinity (MAP)
+* International Centre for Theoretical Physics (ICTP)
+* November 2026, Trieste, Italy
+
+Supercomputing Foundations
+* [Accelerated Edition](https://github.com/llnl/mpibind/blob/master/tutorials/gmis26/half.md)
+* [Extended Edition](https://github.com/llnl/mpibind/blob/master/tutorials/gmis26/full.md)
+* Great Minds in STEM Conference (GMiS)
+* September 2026, Albuquerque, NM
+
+[Mapping Applications on Exascale Systems](https://github.com/llnl/mpibind/blob/master/tutorials/sca26/README.md)
+* 5th Tutorial on Mapping and Affinity (MAP)
+* SCA/HPCAsia 2026
+* January 2026, Osaka, Japan
 
 [Supercomputing Foundations](https://github.com/LLNL/mpibind/blob/master/tutorials/gmis25/README.md)
 * Great Minds in STEM Conference (GMiS)
@@ -18,7 +35,7 @@
 [Supercomputing Architecture: Locality & Topology](https://github.com/LLNL/mpibind/blob/master/tutorials/carla25/README.md)
 * DevOps School for HPC
 * Latin America High Performance Computing Conference (CARLA)
-* September 2025, Virtual 
+* September 2025, Virtual
 
 [Bridging Applications and Hardware](https://github.com/LLNL/mpibind/blob/master/tutorials/eurosys25/README.md)
 * 4th Tutorial on Mapping and Affinity (MAP)
@@ -33,7 +50,7 @@
 [Supercomputer Affinity on HPE Systems](https://github.com/LLNL/mpibind/blob/master/tutorials/cug23/README.md)
 * 2nd Tutorial on Mapping and Affinity (MAP)
 * Cray User Group 2023
-* May 2023, Helsinki, Finland 
+* May 2023, Helsinki, Finland
 
 [Supercomputing Systems 101](https://github.com/LLNL/mpibind/tree/master/tutorials/tapia22/README.md)
 * 2022 CMD-IT/ACM Richard Tapia Celebration of Diversity in Computing Conference
@@ -47,5 +64,3 @@ Supercomputer Affinity
 [Machine Topology and Binding](https://github.com/LLNL/mpibind/blob/master/tutorials/lanl22/README.md)
 * Los Alamos Parallel Computing Summer Lecture Series
 * June 2022, Virtual
-
-
