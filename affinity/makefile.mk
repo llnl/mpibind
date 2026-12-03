@@ -3,52 +3,53 @@
 # Lawrence Livermore National Laboratory
 ##############################################################
 
-# To build with GPU support use the following: 
-# HAVE_NVIDIA_GPUS = 1
-# HAVE_AMD_GPUS    = 1
+# To build with GPU support use the following:
+# HAVE_NVIDIA_GPUS=1
+# HAVE_AMD_GPUS=1
 
 
 CFLAGS      = -Wall -Werror
-HIP_LDFLAGS = -L$(shell hipconfig --path)/lib -lamdhip64
+LDFLAGS     = -lnuma
+HIP_LDFLAGS = -L$(shell hipconfig --path)/lib -lamdhip64 -lstdc++
 
-OBJS        = cpu.o
+# Get hostname and strip trailing numbers
+MACH        = $(shell hostname | sed 's/[0-9]*$$//')
+
+# Program name
+PROG_NAME   = map
+
+OBJS        = cpu.o mem.o
 ifneq ($(strip $(or $(HAVE_AMD_GPUS),$(HAVE_NVIDIA_GPUS))),)
 GPU_FLAGS   = -DHAVE_GPUS
+GPU_SUFFIX  = -gpu
 OBJS       += gpu.o
 endif
 
 
-PROGS = mpi omp mpi+omp
+PROGS = $(PROG_NAME)$(GPU_SUFFIX)
 
 all: $(PROGS)
 
+mach: $(MACH)-$(PROG_NAME)$(GPU_SUFFIX)
 
-mpi: mpi.o $(OBJS)
-ifneq ($(strip $(HAVE_AMD_GPUS)),)
-	mpicc $^ -o $@ $(HIP_LDFLAGS)
-else ifneq ($(strip $(HAVE_NVIDIA_GPUS)),)
-	nvcc -ccbin mpicc -Xlinker -lcuda $^ -o $@
-else
-	mpicc $^ -o $@ 
-endif 
 
-omp: omp.o $(OBJS)
+$(PROG_NAME)$(GPU_SUFFIX): $(PROG_NAME).o $(OBJS)
 ifneq ($(strip $(HAVE_AMD_GPUS)),)
-	$(CC) -fopenmp $^ -o $@ $(HIP_LDFLAGS)
+	mpicc -fopenmp $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
 else ifneq ($(strip $(HAVE_NVIDIA_GPUS)),)
-	nvcc $^ -Xcompiler -fopenmp -o $@
+	nvcc -ccbin mpicc -Xcompiler -fopenmp -Xlinker -lcuda $^ -o $@ $(LDFLAGS)
 else
-	$(CC) -fopenmp $^ -o $@
+	mpicc -fopenmp $^ -o $@ $(LDFLAGS)
 endif
 
-mpi+omp: mpi+omp.o $(OBJS)
+$(MACH)-$(PROG_NAME)$(GPU_SUFFIX): $(PROG_NAME).o $(OBJS)
 ifneq ($(strip $(HAVE_AMD_GPUS)),)
-	mpicc -fopenmp $^ -o $@ $(HIP_LDFLAGS)
+	mpicc -fopenmp $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
 else ifneq ($(strip $(HAVE_NVIDIA_GPUS)),)
-	nvcc -ccbin mpicc -Xcompiler -fopenmp -Xlinker -lcuda $^ -o $@
+	nvcc -ccbin mpicc -Xcompiler -fopenmp -Xlinker -lcuda $^ -o $@ $(LDFLAGS)
 else
-	mpicc -fopenmp $^ -o $@ 
-endif 
+	mpicc -fopenmp $^ -o $@ $(LDFLAGS)
+endif
 
 ifneq ($(strip $(HAVE_AMD_GPUS)),)
 gpu.o: gpu.cpp affinity.h
@@ -56,27 +57,20 @@ gpu.o: gpu.cpp affinity.h
 else
 gpu.o: gpu.cu affinity.h
 	nvcc --Werror all-warnings -x cu -c $<
-endif 
+endif
 
-omp.o: omp.c affinity.h
-	$(CC) $(CFLAGS) $(GPU_FLAGS) -fopenmp -c $<
-
-mpi.o: mpi.c affinity.h
-	mpicc $(CFLAGS) $(GPU_FLAGS) -c $<
-
-mpi+omp.o: mpi+omp.c affinity.h
-#	mpicc $(CFLAGS) $(GPU_FLAGS) -fopenmp -c $<
-	mpicc -Wall $(GPU_FLAGS) -fopenmp -c $<
+$(PROG_NAME).o: $(PROG_NAME).c affinity.h
+	mpicc $(CFLAGS) $(GPU_FLAGS) -fopenmp -c $<
 
 cpu.o: cpu.c
-	$(CC) $(CFLAGS) -c $< 
+	$(CC) $(CFLAGS) -c $<
+
+mem.o: mem.c
+	$(CC) $(CFLAGS) -c $<
 
 gpu.cpp: gpu.cu
 	hipify-perl $< > $@
 
 
 clean:
-	rm -f *.o *~ $(PROGS) gpu.cpp
-
-
-
+	rm -f *.o *~ $(PROG_NAME) $(PROG_NAME)-gpu gpu.cpp
