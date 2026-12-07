@@ -19,14 +19,14 @@ void usage(char *name)
 
 int main(int argc, char *argv[])
 {
-  /* Get rid of compiler warning */
-  //  (void) verbose;
-
   /* Command-line options */
   int verbose = 0;
   int omp = 0;
   int mem = 0;
   int i;
+
+  /* Get rid of compiler warning */
+  (void) verbose;
 
   if (argc > 1)
     for (i = 1; i < argc; i++) {
