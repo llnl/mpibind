@@ -103,7 +103,8 @@ int get_num_cpus()
     return rc;
   }
 
-  return CPU_COUNT(&mask);
+  int count = CPU_COUNT(&mask);
+  return count;
 }
 
 /*

@@ -4,24 +4,26 @@
  ***********************************************************/
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <mpi.h>
+#ifdef WITH_OMP
 #include <omp.h>
+#endif
 #include <sys/mman.h>
 #include "affinity.h"
+
 
 static
 void usage(char *name)
 {
-  printf("Usage: %s [-mem] [-omp] [-help]\n", name);
+  printf("Usage: %s [-mem] [-help]\n", name);
 }
 
 int main(int argc, char *argv[])
 {
   /* Command-line options */
   int verbose = 0;
-  int omp = 0;
   int mem = 0;
   int i;
 
@@ -34,14 +36,12 @@ int main(int argc, char *argv[])
 	verbose = 1;
       else if ( strcmp(argv[i], "-mem") == 0 )
 	mem = 1;
-      else if ( strcmp(argv[i], "-omp") == 0 )
-	omp = 1;
       else if ( strcmp(argv[i], "-h") >= 0 ) {
 	usage(argv[0]);
 	return 0;
       }
     }
-  //  printf("Args: mem=%d omp=%d verb=%d\n", mem, omp, verbose);
+  //  printf("Args: mem=%d verb=%d\n", mem, verbose);
 
   int rank, np, size;
   char hostname[MPI_MAX_PROCESSOR_NAME];
@@ -61,45 +61,46 @@ int main(int argc, char *argv[])
   // When calling 'map' with 'omp' sort with either command:
   // map -omp | sort -k1n -k2n
   // map -omp | sort -k1,1n -k2,2n
-  if ( omp ) {
+
+#ifdef WITH_OMP
 #ifdef HAVE_GPUS
 #pragma omp parallel firstprivate(buf, nc) private(ncpus) shared(rank, np, ngpus)
 #else
 #pragma omp parallel firstprivate(buf, nc) private(ncpus) shared(rank, np)
 #endif
-    {
-      int tid = omp_get_thread_num();
-      ncpus = get_num_cpus();
+  {
+    int tid = omp_get_thread_num();
+    ncpus = get_num_cpus();
 
-      nc += sprintf(buf+nc, "%3d %3d %s %3d CPUs: ",
-		    rank, tid, hostname, ncpus);
-      nc += get_cpu_affinity(buf+nc);
-
-#ifdef HAVE_GPUS
-      nc += sprintf(buf+nc, "%3d %3d %s %3d GPUs: ",
-		    rank, tid, hostname, ngpus);
-      nc += get_gpu_affinity(buf+nc);
-#endif
-
-      /* Print per-worker information */
-      printf("%s", buf);
-    }
-    /* Reset buffer after omp threads printed */
-    nc = 0;
-    buf[0] = '\0';
-  } else {
-    nc += sprintf(buf+nc, "%3d %s %3d CPUs: ",
-		  rank, hostname, ncpus);
+    nc += sprintf(buf+nc, "%3d %3d %s %3d CPUs: ",
+		  rank, tid, hostname, ncpus);
     nc += get_cpu_affinity(buf+nc);
 
 #ifdef HAVE_GPUS
-    nc += sprintf(buf+nc, "%3d %s %3d GPUs: ",
-		  rank, hostname, ngpus);
+    nc += sprintf(buf+nc, "%3d %3d %s %3d GPUs: ",
+		  rank, tid, hostname, ngpus);
     nc += get_gpu_affinity(buf+nc);
-    //    if (verbose)
-    //      nc += get_gpu_info_all(buf+nc);
 #endif
+
+    /* Print per-worker information */
+    printf("%s", buf);
   }
+  /* Reset buffer after omp threads printed */
+  nc = 0;
+  buf[0] = '\0';
+#else
+  nc += sprintf(buf+nc, "%3d %s %3d CPUs: ",
+		rank, hostname, ncpus);
+  nc += get_cpu_affinity(buf+nc);
+
+#ifdef HAVE_GPUS
+  nc += sprintf(buf+nc, "%3d %s %3d GPUs: ",
+		rank, hostname, ngpus);
+  nc += get_gpu_affinity(buf+nc);
+  //    if (verbose)
+  //      nc += get_gpu_info_all(buf+nc);
+#endif
+#endif
 
   if ( mem ) {
     size_t map_size;

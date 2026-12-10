@@ -4,16 +4,44 @@
 ##############################################################
 
 # To build with GPU support use the following:
-# HAVE_NVIDIA_GPUS=1
-# HAVE_AMD_GPUS=1
+# WITH_NVIDIA_GPUS=1
+# WITH_AMD_GPUS=1
 
+# To build with OpenMP support use the following:
+# WITH_OMP=1
+
+##############################################################
+# IMPORTANT: GNU OpenMP (libgomp) CPU Affinity Issue
+##############################################################
+# This issue ONLY affects builds with WITH_OMP=1 (OpenMP enabled).
+# MPI-only and GPU-only builds work correctly with both GCC and
+# Intel compilers.
+#
+# When compiling WITH_OMP=1 using 'gcc -fopenmp', the executable
+# links with libgomp (GNU OpenMP runtime), which aggressively sets
+# CPU affinity to 1 CPU per process during initialization - BEFORE
+# main() even starts. This overrides any affinity set by job
+# schedulers (mpibind, SLURM, etc.).
+#
+# SYMPTOM: Processes report only 1 CPU instead of the full
+# allocation (e.g., 1 CPU instead of 28).
+#
+# SOLUTION: Use Intel compiler (mpicc wrapping icc) which links
+# with libiomp5 (Intel OpenMP runtime). libiomp5 does NOT
+# aggressively override CPU affinity.
+#
+# WORKAROUNDS if using GCC-based MPI with WITH_OMP=1:
+# 1. Don't use WITH_OMP=1 (compile without OpenMP support)
+# 2. Set environment variable: OMP_PROC_BIND=false
+# 3. Set environment variable: GOMP_CPU_AFFINITY=""
+# 4. Use LD_PRELOAD to load libiomp5 before libgomp
+##############################################################
 
 CFLAGS       = -Wall -Werror
 LDFLAGS      = -lnuma
 HIP_LDFLAGS  = -L$(shell hipconfig --path)/lib -lamdhip64 -lstdc++
-MPI_INCDIR   = $(shell mpicc -show | sed -n 's/.*-I\([^ ]*\).*/\1/p' | head -1)
-MPI_LIBDIR   = $(shell mpicc -show | sed -n 's/.*-L\([^ ]*\).*/\1/p' | head -1)
-CUDA_LDFLAGS = -lcuda -L$(MPI_LIBDIR) -Xlinker -rpath -Xlinker $(MPI_LIBDIR) -lmpi
+CUDA_LIBDIR  = $(shell dirname $$(which nvcc))/../lib64
+CUDA_LDFLAGS = -L$(CUDA_LIBDIR) -Wl,-rpath,$(CUDA_LIBDIR) -lcudart -lcuda
 
 # Get hostname and strip trailing numbers
 MACH        = $(shell hostname | sed 's/[0-9]*$$//')
@@ -22,30 +50,44 @@ MACH        = $(shell hostname | sed 's/[0-9]*$$//')
 PROG_NAME   = map
 
 OBJS        = cpu.o mem.o
-ifneq ($(strip $(or $(HAVE_AMD_GPUS),$(HAVE_NVIDIA_GPUS))),)
+
+# Add OpenMP flags if requested
+ifneq ($(strip $(WITH_OMP)),)
+OMP_FLAGS   = -DWITH_OMP -fopenmp
+OMP_SUFFIX  = -omp
+else
+OMP_FLAGS   =
+OMP_SUFFIX  =
+endif
+
+# Add GPU support if requested
+ifneq ($(strip $(or $(WITH_AMD_GPUS),$(WITH_NVIDIA_GPUS))),)
 GPU_FLAGS   = -DHAVE_GPUS
 GPU_SUFFIX  = -gpu
 OBJS       += gpu.o
 endif
 
 
-PROGS = $(PROG_NAME)$(GPU_SUFFIX)
+PROGS = $(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
 
 all: $(PROGS)
 
-mach: $(MACH)-$(PROG_NAME)$(GPU_SUFFIX)
+mach: $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
 
 
-$(PROG_NAME)$(GPU_SUFFIX) $(MACH)-$(PROG_NAME)$(GPU_SUFFIX): $(PROG_NAME).o $(OBJS)
-ifneq ($(strip $(HAVE_AMD_GPUS)),)
-	mpicc -fopenmp $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
-else ifneq ($(strip $(HAVE_NVIDIA_GPUS)),)
-	nvcc -ccbin gcc -Xcompiler -fopenmp $^ -o $@ $(LDFLAGS) $(CUDA_LDFLAGS)
+# Link with mpicc (Intel compiler) to use libiomp5 instead of libgomp.
+# For NVIDIA GPU builds, we use mpicc instead of nvcc to avoid libgomp.
+# This requires manually linking CUDA runtime libraries (-lcudart -lcuda).
+$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX) $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX): $(PROG_NAME).o $(OBJS)
+ifneq ($(strip $(WITH_AMD_GPUS)),)
+	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
+else ifneq ($(strip $(WITH_NVIDIA_GPUS)),)
+	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(CUDA_LDFLAGS)
 else
-	mpicc -fopenmp $^ -o $@ $(LDFLAGS)
+	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS)
 endif
 
-ifneq ($(strip $(HAVE_AMD_GPUS)),)
+ifneq ($(strip $(WITH_AMD_GPUS)),)
 gpu.o: gpu.cpp affinity.h
 	hipcc -c $<
 else
@@ -53,12 +95,9 @@ gpu.o: gpu.cu affinity.h
 	nvcc --Werror all-warnings -x cu -c $<
 endif
 
+# Compile map.c with mpicc (Intel compiler) to avoid libgomp affinity issues
 $(PROG_NAME).o: $(PROG_NAME).c affinity.h
-ifneq ($(strip $(HAVE_NVIDIA_GPUS)),)
-	gcc $(CFLAGS) $(GPU_FLAGS) -fopenmp -I$(MPI_INCDIR) -c $<
-else
-	mpicc $(CFLAGS) $(GPU_FLAGS) -fopenmp -c $<
-endif
+	mpicc $(CFLAGS) $(GPU_FLAGS) $(OMP_FLAGS) -c $<
 
 cpu.o: cpu.c
 	$(CC) $(CFLAGS) -c $<
@@ -71,4 +110,4 @@ gpu.cpp: gpu.cu
 
 
 clean:
-	rm -f *.o *~ $(PROG_NAME) $(PROG_NAME)-gpu gpu.cpp
+	rm -f *.o *~ $(PROG_NAME) $(PROG_NAME)-omp $(PROG_NAME)-gpu $(PROG_NAME)-omp-gpu gpu.cpp
