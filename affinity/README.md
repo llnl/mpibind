@@ -4,6 +4,16 @@
 The `map` programs report the mapping of processes and threads to
 CPUs, GPUs, and memory.
 
+## Command-Line Options
+
+```
+Usage: map [-mem] [-pci] [-loc] [-help]
+```
+
+* -mem: Allocate memory and report NUMA node binding and page size.
+* -pci: Display PCIe Bus IDs (e.g., 0000:01:00.0) instead of logical OS device names (cxi0, rsmi0).
+* -loc: Evaluate NUMA locality between each rank (or OpenMP thread in map-omp) and its bound GPUs and NICs, printing a global locality summary.
+
 
 ## Building
 
@@ -28,9 +38,7 @@ present.
 ## Running
 
 The programs can be run with any resource manager. The following
-examples use Slurm.
-
-To report the memory mapping, use the `-mem` runtime option.
+examples use Slurm and Flux.
 
 
 ```bash
@@ -80,4 +88,34 @@ $ srun -N1 -n4 ./map-gpu
   2 matrix32  56 CPUs: 56-83,168-195
   3 matrix32   1 GPUs: 0000:CC:00.0
   3 matrix32  56 CPUs: 84-111,196-223
+```
+
+```bash
+$ flux run -N2 -n8 -x ./map-gpu -loc
+  0 tuolumne1024   1 GPUs: rsmi0
+  0 tuolumne1024   1 NICs: cxi0
+  0 tuolumne1024  21 CPUs: 1-7,9-15,17-23
+  1 tuolumne1024   1 GPUs: rsmi1
+  1 tuolumne1024   1 NICs: cxi1
+  1 tuolumne1024  21 CPUs: 25-31,33-39,41-47
+  2 tuolumne1024   1 GPUs: rsmi2
+  2 tuolumne1024   1 NICs: cxi2
+  2 tuolumne1024  21 CPUs: 49-55,57-63,65-71
+  3 tuolumne1024   1 GPUs: rsmi3
+  3 tuolumne1024   1 NICs: cxi3
+  3 tuolumne1024  21 CPUs: 73-79,81-87,89-95
+  4 tuolumne1030   1 GPUs: rsmi0
+  4 tuolumne1030   1 NICs: cxi0
+  4 tuolumne1030  21 CPUs: 1-7,9-15,17-23
+  5 tuolumne1030   1 GPUs: rsmi1
+  5 tuolumne1030   1 NICs: cxi1
+  5 tuolumne1030  21 CPUs: 25-31,33-39,41-47
+  6 tuolumne1030   1 GPUs: rsmi2
+  6 tuolumne1030   1 NICs: cxi2
+  6 tuolumne1030  21 CPUs: 49-55,57-63,65-71
+  7 tuolumne1030   1 GPUs: rsmi3
+  7 tuolumne1030   1 NICs: cxi3
+  7 tuolumne1030  21 CPUs: 73-79,81-87,89-95
+GPU locality: 100% (8/8)
+NIC locality: 100% (8/8)
 ```

@@ -91,7 +91,7 @@ int get_affinity(int *cpus, int *count)
 /*
  * Get the number of CPUs where this worker can run.
  */
-int get_num_cpus()
+int get_cpu_count()
 {
   cpu_set_t mask;
 

@@ -6,7 +6,6 @@
 # To build with GPU support use the following:
 # WITH_NVIDIA_GPUS=1
 # WITH_AMD_GPUS=1
-
 # To build with OpenMP support use the following:
 # WITH_OMP=1
 
@@ -37,11 +36,26 @@
 # 4. Use LD_PRELOAD to load libiomp5 before libgomp
 ##############################################################
 
+# HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0 flux run -N2 -n8 -x mpibind/affinity/map-gpu -pci | sort
+
 CFLAGS       = -Wall -Werror
-LDFLAGS      = -lnuma
+LDFLAGS      = -lnuma $(HWLOC_LIBS)
 HIP_LDFLAGS  = -L$(shell hipconfig --path)/lib -lamdhip64 -lstdc++
 CUDA_LIBDIR  = $(shell dirname $$(which nvcc))/../lib64
 CUDA_LDFLAGS = -L$(CUDA_LIBDIR) -Wl,-rpath,$(CUDA_LIBDIR) -lcudart -lcuda
+
+HWLOC_CFLAGS := $(shell pkg-config --cflags hwloc 2>/dev/null)
+HWLOC_LIBS   := $(shell pkg-config --libs hwloc 2>/dev/null)
+# Fallback if pkg-config doesn't find hwloc
+# (e.g., if HWLOC_ROOT is set by a module)
+ifeq ($(HWLOC_LIBS),)
+  ifdef HWLOC_ROOT
+    HWLOC_CFLAGS := -I$(HWLOC_ROOT)/include
+    HWLOC_LIBS   := -L$(HWLOC_ROOT)/lib -Wl,-rpath,$(HWLOC_ROOT)/lib -lhwloc
+  else
+    HWLOC_LIBS   := -lhwloc
+  endif
+endif
 
 # Get hostname and strip trailing numbers
 MACH        = $(shell hostname | sed 's/[0-9]*$$//')
@@ -49,7 +63,7 @@ MACH        = $(shell hostname | sed 's/[0-9]*$$//')
 # Program name
 PROG_NAME   = map
 
-OBJS        = cpu.o mem.o
+OBJS        = cpu.o mem.o nic.o loc.o
 
 # Add OpenMP flags if requested
 ifneq ($(strip $(WITH_OMP)),)
@@ -104,6 +118,12 @@ cpu.o: cpu.c
 
 mem.o: mem.c
 	$(CC) $(CFLAGS) -c $<
+
+nic.o: nic.c
+	$(CC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
+
+loc.o: loc.c
+	$(CC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
 
 gpu.cpp: gpu.cu
 	hipify-perl $< > $@
