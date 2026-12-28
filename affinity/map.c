@@ -26,37 +26,35 @@
  * Prints clean integer or single-decimal percentages
  */
 static
-void print_locality_line(const char *label, int loc, int tot)
+void print_locality_line(const char *label, long loc, long tot)
 {
-  if (tot <= 0) {
-    printf("%s locality: N/A (0/0)\n", label);
+  if (tot <= 0)
     return;
-  }
 
-  if ((100 * loc) % tot == 0) {
-    printf("%s locality: %d%% (%d/%d)\n",
-	   label, (100 * loc) / tot, loc, tot);
-  } else {
-    printf("%s locality: %.1f%% (%d/%d)\n",
-	   label, 100.0 * (double)loc / (double)tot, loc, tot);
-  }
+  /* For output to work well with 'sort -n' either:
+     Print to stderr or
+     Prefix with \t# on stdout */
+  fprintf(stderr, "# %-4s locality: %5.1f%% (%ld/%ld)\n",
+	  label, 100.0 * (double)loc / (double)tot, loc, tot);
 }
 
+
 static
-void report_global_locality(int rank,
-			    int gpu_local, int gpu_total,
-			    int nic_local, int nic_total) {
-  int send_counts[4] = { gpu_local, gpu_total, nic_local, nic_total };
-  int recv_counts[4] = { 0, 0, 0, 0 };
+void print_all_localities(int root, int has_mem,
+			  const long vals[10])
+{
+  long totals[10] = { 0 };
+  MPI_Reduce(vals, totals, 10, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
-  MPI_Reduce(send_counts, recv_counts, 4, MPI_INT, MPI_SUM, 0,
-	     MPI_COMM_WORLD);
-
-  if (rank == 0) {
+  if (root == 0) {
+    print_locality_line("NUMA", totals[0], totals[1]);
+    print_locality_line("L3",   totals[2], totals[3]);
 #ifdef HAVE_GPUS
-    print_locality_line("GPU", recv_counts[0], recv_counts[1]);
+    print_locality_line("GPU",  totals[4], totals[5]);
 #endif
-    print_locality_line("NIC", recv_counts[2], recv_counts[3]);
+    print_locality_line("NIC",  totals[6], totals[7]);
+    if (has_mem)
+      print_locality_line("MEM", totals[8], totals[9]);
   }
 }
 
@@ -147,15 +145,20 @@ int main(int argc, char *argv[])
 
   char buf[LONG_STR_SIZE];
   int nc = 0;
-  int ncpus = get_cpu_count();
+
+  int ncpus  = get_cpu_count();
 #ifdef HAVE_GPUS
-  int ngpus = get_gpu_count();
+  int ngpus  = get_gpu_count();
 #endif
-  int nnics = get_nic_count();
+  int nnics  = get_nic_count();
+  int nnumas = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE);
+  int nl3s   = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_L3CACHE);
 
   /* Locality evaluation if (-loc) */
-  int gpu_local = 0, gpu_total = 0;
-  int nic_local = 0, nic_total = 0;
+  int gpu_local  = 0, gpu_total  = 0;
+  int nic_local  = 0, nic_total  = 0;
+  int numa_local = 0, numa_total = 0;
+  int l3_local   = 0, l3_total   = 0;
 
   /* MPI_Sendrecv_replace() and get_nic_count() run once
      on the main thread before #pragma omp parallel,
@@ -164,13 +167,15 @@ int main(int argc, char *argv[])
 
 #ifdef WITH_OMP
 #ifdef HAVE_GPUS
-#pragma omp parallel firstprivate(buf, nc) private(ncpus) \
-  shared(rank, np, ngpus, nnics, topo, use_pci, loc)	  \
-  reduction(+:gpu_local,gpu_total,nic_local,nic_total)
+#pragma omp parallel firstprivate(buf, nc) private(ncpus)	   \
+  shared(rank, np, ngpus, nnics, nnumas, nl3s, topo, use_pci, loc) \
+  reduction(+:gpu_local, gpu_total, nic_local, nic_total,	   \
+	    numa_local, numa_total, l3_local, l3_total)
 #else
-#pragma omp parallel firstprivate(buf, nc) private(ncpus)	\
-  shared(rank, np, nnics, topo, use_pci, loc)			\
-  reduction(+:nic_local, nic_total)
+#pragma omp parallel firstprivate(buf, nc) private(ncpus)   \
+  shared(rank, np, nnics, nnumas, nl3s, topo, use_pci, loc) \
+  reduction(+:nic_local, nic_total,			    \
+  	    numa_local, numa_total, l3_local, l3_total)
 #endif
   {
     int tid = omp_get_thread_num();
@@ -208,17 +213,41 @@ int main(int argc, char *argv[])
       }
     }
 
+    if (loc) {
+      int t_loc = 0, t_tot = 0;
+      if (nnumas > 0) {
+	eval_cpu_locality(topo, HWLOC_OBJ_NUMANODE, &t_loc, &t_tot);
+	numa_local += t_loc;
+	numa_total += t_tot;
+      }
+      if (nl3s > 0) {
+	eval_cpu_locality(topo, HWLOC_OBJ_L3CACHE, &t_loc, &t_tot);
+	l3_local += t_loc;
+	l3_total += t_tot;
+      }
+    }
+
     printf("%s", buf);
   }
   /* Reset buffer after omp threads printed */
   nc = 0;
   buf[0] = '\0';
 
-  /* Non-OpenMP */
 #else
+  /*************************
+   * Non-OpenMP
+   *************************/
+
   nc += sprintf(buf + nc, "%3d %s %3d CPUs: ",
 		rank, hostname, ncpus);
   nc += get_cpu_affinity(buf+nc);
+
+  if (loc) {
+    if (nnumas > 0)
+      eval_cpu_locality(topo, HWLOC_OBJ_NUMANODE, &numa_local, &numa_total);
+    if (nl3s > 0)
+      eval_cpu_locality(topo, HWLOC_OBJ_L3CACHE, &l3_local, &l3_total);
+  }
 
 #ifdef HAVE_GPUS
   nc += sprintf(buf + nc, "%3d %s %3d GPUs: ",
@@ -241,10 +270,11 @@ int main(int argc, char *argv[])
   }
 #endif
 
-  if ( mem ) {
-    size_t map_size;
-    void *ptr = alloc_mem(4*2*MB, &map_size);
+  long mem_local = 0, mem_total = 0;
 
+  if (mem) {
+    size_t map_size;
+    void *ptr = alloc_mem(4 * 2 * MB, &map_size);
     if (ptr) {
       char mpol[LONG_STR_SIZE];
       get_mem_policy(mpol);
@@ -255,6 +285,10 @@ int main(int argc, char *argv[])
       nc += sprintf(buf+nc, "%3d %s %3s NUMA: %d %s %zuKB\n",
 		    rank, hostname, "", numa, mpol, psize);
 
+      if (loc) {
+	eval_mem_locality(topo, getpid(), (uintptr_t)ptr,
+			  &mem_local, &mem_total);
+      }
       munmap(ptr, map_size);
     }
   }
@@ -264,7 +298,12 @@ int main(int argc, char *argv[])
 
   if (loc) {
     MPI_Barrier(MPI_COMM_WORLD);
-    report_global_locality(rank, gpu_local, gpu_total, nic_local, nic_total);
+    long vals[10] = { numa_local, numa_total,
+		      l3_local,   l3_total,
+		      gpu_local,  gpu_total,
+		      nic_local,  nic_total,
+		      mem_local,  mem_total };
+    print_all_localities(rank, mem, vals);
   }
 
   hwloc_topology_destroy(topo);

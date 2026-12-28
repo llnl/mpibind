@@ -52,6 +52,14 @@ extern "C" {
 			const char **pci_busids, int num_devices,
 			int *local_count, int *valid_count);
 
+  int eval_mem_locality(hwloc_topology_t topo,
+			pid_t pid, uintptr_t vma,
+			long *local_pages, long *total_pages);
+
+  int eval_cpu_locality(hwloc_topology_t topo,
+			hwloc_obj_type_t domain_type,
+			int *local_count, int *total_count);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
