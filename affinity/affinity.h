@@ -60,6 +60,13 @@ extern "C" {
 			hwloc_obj_type_t domain_type,
 			int *local_count, int *total_count);
 
+#ifdef MPI_VERSION
+  int eval_core_utilization(hwloc_topology_t topo,
+			    hwloc_const_cpuset_t used_cpuset,
+			    MPI_Comm comm,
+			    int *used_cores, int *total_cores);
+#endif
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

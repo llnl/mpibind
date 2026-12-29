@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <unistd.h>
 #include <hwloc.h>
+#include <mpi.h>
 #include "affinity.h"
 
 
@@ -239,5 +240,93 @@ int eval_cpu_locality(hwloc_topology_t topo,
 
   if (local_count) *local_count = max_local;
   if (total_count) *total_count = total;
+  return 0;
+}
+
+/*
+ * Computes node-wide physical core utilization (HWLOC_OBJ_CORE) across
+ * all ranks in 'comm' sharing the same physical compute node.
+ * Only node-local rank 0 populates non-zero (*used_cores, *total_cores)
+ * so each physical node is counted once in a global MPI_Reduce.
+ */
+int eval_core_utilization(hwloc_topology_t topo,
+			  hwloc_const_cpuset_t used_cpuset,
+                          MPI_Comm comm,
+			  int *used_cores, int *total_cores)
+{
+  if (used_cores) *used_cores = 0;
+  if (total_cores) *total_cores = 0;
+
+  if (!topo || !used_cpuset) {
+    return -1;
+  }
+
+  MPI_Comm node_comm;
+  MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0,
+		      MPI_INFO_NULL, &node_comm);
+
+  int node_rank, node_size;
+  MPI_Comm_rank(node_comm, &node_rank);
+  MPI_Comm_size(node_comm, &node_size);
+
+  /* Serialize this rank's used_cpuset to a hex string */
+  char *mask_str = NULL;
+  hwloc_bitmap_asprintf(&mask_str, used_cpuset);
+  int my_len = mask_str ? (int)strlen(mask_str) + 1 : 1;
+
+  int max_len = 0;
+  MPI_Allreduce(&my_len, &max_len, 1, MPI_INT, MPI_MAX, node_comm);
+
+  char *send_buf = calloc(max_len, 1);
+  if (mask_str) {
+    memcpy(send_buf, mask_str, my_len);
+    free(mask_str);
+  }
+
+  char *recv_buf = NULL;
+  if (node_rank == 0) {
+    recv_buf = calloc((size_t)node_size * (size_t)max_len, 1);
+  }
+
+  MPI_Gather(send_buf, max_len, MPI_CHAR,
+             recv_buf, max_len, MPI_CHAR, 0, node_comm);
+  free(send_buf);
+
+  if (node_rank == 0) {
+    hwloc_cpuset_t node_union = hwloc_bitmap_alloc();
+    hwloc_cpuset_t tmp = hwloc_bitmap_alloc();
+
+    for (int r = 0; r < node_size; r++) {
+      const char *str = recv_buf + (size_t)r * (size_t)max_len;
+      if (str[0] != '\0' && hwloc_bitmap_sscanf(tmp, str) == 0) {
+        hwloc_bitmap_or(node_union, node_union, tmp);
+      }
+    }
+    free(recv_buf);
+
+    /* Count total physical cores and how many intersect node_union */
+    int total = 0;
+    int used = 0;
+    hwloc_obj_t core = NULL;
+    while ((core = hwloc_get_next_obj_by_type(topo, HWLOC_OBJ_CORE, core))
+	   != NULL) {
+      if (!core->cpuset)
+        continue;
+      total++;
+      if (hwloc_bitmap_intersects(node_union, core->cpuset)) {
+        used++;
+      }
+    }
+
+    hwloc_bitmap_free(tmp);
+    hwloc_bitmap_free(node_union);
+
+    if (used_cores)
+      *used_cores = used;
+    if (total_cores)
+      *total_cores = total;
+  }
+
+  MPI_Comm_free(&node_comm);
   return 0;
 }

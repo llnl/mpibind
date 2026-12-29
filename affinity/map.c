@@ -1,6 +1,8 @@
 /***********************************************************
  * Edgar A. Leon
  * Lawrence Livermore National Laboratory
+ *
+ * Assisted by Gemini (Google AI)
  ***********************************************************/
 
 #include <stdio.h>
@@ -13,8 +15,20 @@
 #include <sys/mman.h>
 #include "affinity.h"
 
-#define USAGE_STR "Usage: %s [-mem] [-pci] [-loc] [-help]\n"
+#define USAGE_STR "Usage: %s [-mem] [-pci] [-loc] [-proc] [-help]\n"
+#define PRINT_FMT "# %-4s %11s: %5.1f%% (%ld/%ld)"
 #define MAX_DEVS 32
+
+enum {
+  LOC_NUMA_L = 0, LOC_NUMA_T,
+  LOC_L3_L,       LOC_L3_T,
+  LOC_GPU_L,      LOC_GPU_T,
+  LOC_NIC_L,      LOC_NIC_T,
+  LOC_MEM_L,      LOC_MEM_T,
+  LOC_CORE_U,     LOC_CORE_T,
+  LOC_BG_UNBOUND,
+  LOC_NUM_VALS
+};
 
 /*
  * When calling 'map-omp' sort with either command:
@@ -34,27 +48,33 @@ void print_locality_line(const char *label, long loc, long tot)
   /* For output to work well with 'sort -n' either:
      Print to stderr or
      Prefix with \t# on stdout */
-  fprintf(stderr, "# %-4s locality: %5.1f%% (%ld/%ld)\n",
-	  label, 100.0 * (double)loc / (double)tot, loc, tot);
+  fprintf(stderr, PRINT_FMT"\n", label, "locality",
+	  100.0 * (double)loc / (double)tot, loc, tot);
 }
-
 
 static
 void print_all_localities(int root, int has_mem,
-			  const long vals[10])
+			  const long vals[LOC_NUM_VALS])
 {
-  long totals[10] = { 0 };
-  MPI_Reduce(vals, totals, 10, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+  long totals[LOC_NUM_VALS] = { 0 };
+  MPI_Reduce(vals, totals, LOC_NUM_VALS, MPI_LONG, MPI_SUM,
+	     0, MPI_COMM_WORLD);
 
   if (root == 0) {
-    print_locality_line("NUMA", totals[0], totals[1]);
-    print_locality_line("L3",   totals[2], totals[3]);
+    print_locality_line("NUMA", totals[LOC_NUMA_L], totals[LOC_NUMA_T]);
+    print_locality_line("L3",   totals[LOC_L3_L], totals[LOC_L3_T]);
 #ifdef HAVE_GPUS
-    print_locality_line("GPU",  totals[4], totals[5]);
+    print_locality_line("GPU",  totals[LOC_GPU_L], totals[LOC_GPU_T]);
 #endif
-    print_locality_line("NIC",  totals[6], totals[7]);
+    print_locality_line("NIC",  totals[LOC_NIC_L], totals[LOC_NIC_T]);
     if (has_mem)
-      print_locality_line("MEM", totals[8], totals[9]);
+      print_locality_line("MEM", totals[LOC_MEM_L], totals[LOC_MEM_T]);
+    if (totals[LOC_CORE_T] > 0) {
+      fprintf(stderr, PRINT_FMT"%s\n", "Core", "utilization",
+              100.0 * (double)totals[LOC_CORE_U] / (double)totals[LOC_CORE_T],
+              totals[LOC_CORE_U], totals[LOC_CORE_T],
+	      (totals[LOC_BG_UNBOUND] > 0) ? " [background threads unbound]" : "");
+    }
   }
 }
 
@@ -94,24 +114,18 @@ int main(int argc, char *argv[])
   MPI_Get_processor_name(hostname, &size);
 
   /* Command-line options */
-  int verbose = 0;
-  int mem = 0;
-  int use_pci = 0;
-  int loc = 0;
   int i;
-
-  /* Get rid of compiler warning */
-  (void) verbose;
+  int mem = 0, use_pci = 0, loc = 0, proc = 0;
 
   for (i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "-v") == 0)
-      verbose = 1;
-    else if (strcmp(argv[i], "-mem") == 0)
+    if (strcmp(argv[i], "-mem") == 0)
       mem = 1;
     else if (strcmp(argv[i], "-pci") == 0)
       use_pci = 1;
     else if (strcmp(argv[i], "-loc") == 0)
       loc = 1;
+    else if (strcmp(argv[i], "-proc") == 0)
+      proc = 1;
     else if (strcmp(argv[i], "-h") == 0 ||
 	     strcmp(argv[i], "-help") == 0) {
       if (rank == 0)
@@ -133,6 +147,7 @@ int main(int argc, char *argv[])
   hwloc_topology_init(&topo);
   hwloc_topology_set_io_types_filter(topo, HWLOC_TYPE_FILTER_KEEP_IMPORTANT);
   hwloc_topology_load(topo);
+  hwloc_cpuset_t rank_used_cpuset = hwloc_bitmap_alloc();
 
   /* Trigger lazy NIC initialization across nodes before querying */
   if (np > 1) {
@@ -146,10 +161,10 @@ int main(int argc, char *argv[])
   char buf[LONG_STR_SIZE];
   int nc = 0;
 
-  int ncpus  = get_cpu_count();
 #ifdef HAVE_GPUS
   int ngpus  = get_gpu_count();
 #endif
+  int ncpus  = get_cpu_count();
   int nnics  = get_nic_count();
   int nnumas = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE);
   int nl3s   = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_L3CACHE);
@@ -168,12 +183,14 @@ int main(int argc, char *argv[])
 #ifdef WITH_OMP
 #ifdef HAVE_GPUS
 #pragma omp parallel firstprivate(buf, nc) private(ncpus)	   \
-  shared(rank, np, ngpus, nnics, nnumas, nl3s, topo, use_pci, loc) \
+  shared(rank, np, ngpus, nnics, nnumas, nl3s, topo, use_pci,	   \
+	 loc, rank_used_cpuset)					   \
   reduction(+:gpu_local, gpu_total, nic_local, nic_total,	   \
 	    numa_local, numa_total, l3_local, l3_total)
 #else
 #pragma omp parallel firstprivate(buf, nc) private(ncpus)   \
-  shared(rank, np, nnics, nnumas, nl3s, topo, use_pci, loc) \
+  shared(rank, np, nnics, nnumas, nl3s, topo, use_pci,	    \
+	 loc, rank_used_cpuset)				    \
   reduction(+:nic_local, nic_total,			    \
   	    numa_local, numa_total, l3_local, l3_total)
 #endif
@@ -184,6 +201,17 @@ int main(int argc, char *argv[])
     nc += sprintf(buf+nc, "%3d %3d %s %3d CPUs: ",
 		  rank, tid, hostname, ncpus);
     nc += get_cpu_affinity(buf+nc);
+
+    if (loc) {
+      hwloc_cpuset_t t_cpuset = hwloc_bitmap_alloc();
+      if (hwloc_get_cpubind(topo, t_cpuset, HWLOC_CPUBIND_THREAD) == 0) {
+#pragma omp critical
+	{
+	  hwloc_bitmap_or(rank_used_cpuset, rank_used_cpuset, t_cpuset);
+	}
+      }
+      hwloc_bitmap_free(t_cpuset);
+    }
 
 #ifdef HAVE_GPUS
     nc += sprintf(buf + nc, "%3d %3d %s %3d GPUs: ",
@@ -234,7 +262,7 @@ int main(int argc, char *argv[])
   buf[0] = '\0';
 
 #else
-  /*************************
+/*************************
    * Non-OpenMP
    *************************/
 
@@ -243,6 +271,7 @@ int main(int argc, char *argv[])
   nc += get_cpu_affinity(buf+nc);
 
   if (loc) {
+    hwloc_get_cpubind(topo, rank_used_cpuset, HWLOC_CPUBIND_THREAD);
     if (nnumas > 0)
       eval_cpu_locality(topo, HWLOC_OBJ_NUMANODE, &numa_local, &numa_total);
     if (nl3s > 0)
@@ -297,15 +326,37 @@ int main(int argc, char *argv[])
   fflush(stdout);
 
   if (loc) {
+    int bg_unbound = 0;
+    if (proc) {
+      hwloc_cpuset_t proc_cpuset = hwloc_bitmap_alloc();
+      if (hwloc_get_cpubind(topo, proc_cpuset,
+			    HWLOC_CPUBIND_PROCESS) == 0) {
+	if (!hwloc_bitmap_isincluded(proc_cpuset, rank_used_cpuset))
+	  bg_unbound = 1;
+	hwloc_bitmap_or(rank_used_cpuset, rank_used_cpuset, proc_cpuset);
+      }
+      hwloc_bitmap_free(proc_cpuset);
+    }
+
     MPI_Barrier(MPI_COMM_WORLD);
-    long vals[10] = { numa_local, numa_total,
-		      l3_local,   l3_total,
-		      gpu_local,  gpu_total,
-		      nic_local,  nic_total,
-		      mem_local,  mem_total };
+    int cores_used = 0, cores_total = 0;
+    eval_core_utilization(topo, rank_used_cpuset, MPI_COMM_WORLD,
+			  &cores_used, &cores_total);
+
+    long vals[LOC_NUM_VALS] =
+      {
+       [LOC_NUMA_L]     = numa_local, [LOC_NUMA_T] = numa_total,
+       [LOC_L3_L]       = l3_local,   [LOC_L3_T]   = l3_total,
+       [LOC_GPU_L]      = gpu_local,  [LOC_GPU_T]  = gpu_total,
+       [LOC_NIC_L]      = nic_local,  [LOC_NIC_T]  = nic_total,
+       [LOC_MEM_L]      = mem_local,  [LOC_MEM_T]  = mem_total,
+       [LOC_CORE_U]     = cores_used, [LOC_CORE_T] = cores_total,
+       [LOC_BG_UNBOUND] = bg_unbound
+      };
     print_all_localities(rank, mem, vals);
   }
 
+  hwloc_bitmap_free(rank_used_cpuset);
   hwloc_topology_destroy(topo);
   MPI_Finalize();
 

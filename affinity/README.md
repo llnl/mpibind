@@ -2,20 +2,22 @@
 # Report the mapping of workers to the hardware
 
 The `map` programs report the mapping of processes and threads to
-CPUs, GPUs, and memory.
+CPUs, GPUs, NICs, and memory.
 
 ## Command-Line Options
 
 ```
-Usage: map [-mem] [-pci] [-loc] [-help]
+Usage: map [-mem] [-pci] [-loc] [-proc] [-help]
 ```
 
 * `-mem`: Allocate memory pages and report NUMA policy, backing NUMA node, and page size.
 * `-pci`: Print PCIe bus addresses instead of logical OS device identifiers.
-* `-loc`: Evaluate global NUMA and cache locality across processes (or OpenMP thread in `map-omp`) and print a summary: 
-   * **NUMA & L3**: Fraction of assigned logical CPUs sharing each worker's home NUMA node and L3 cache domain.
+* `-loc`: Evaluate global NUMA, cache, device, and core utilization metrics across processes (or OpenMP thread in `map-omp`) and print a summary to `stderr`: 
+   * **NUMA & L3**: Fraction of assigned logical CPUs sharing each worker's home NUMA and L3 cache domain.
    * **GPU & NIC**: Fraction of bound GPUs and active network interfaces sharing the worker's NUMA domain. 
-   * **MEM** (when combined with `-mem`): Fraction of allocated pages placed on NUMA nodes local to the process' bound CPUs.
+   * **MEM** (when combined with `-mem`): Fraction of allocated pages placed on NUMA nodes local to the process's bound CPUs.
+   * **Core utilization**: Fraction of physical cores across allocated nodes bound to compute threads (or all prcess threads when combined with `-proc`).
+* `-proc`: When combined with `-loc`, include process-wide CPU bindings (`HWLOC_CPUBIND_PROCESS`) in `Core utilization` to detect unbound runtime or background helper threads (e.g., ROCm/HSA signal threads when `HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0` is not set). 
    
 
 ## Building
@@ -94,10 +96,11 @@ $ srun -N1 -n4 ./map-gpu
 ```
 
 ```bash
-flux run -N1 -n4 -x ./tuolumne-map-gpu -loc
-# NUMA locality: 100.0% (84/84)
-# L3   locality:  33.3% (28/84)
-# GPU  locality: 100.0% (4/4)
+$ flux run -N1 -n4 -x ./map-gpu -loc -proc
+# NUMA    locality: 100.0% (84/84)
+# L3      locality:  33.3% (28/84)
+# GPU     locality: 100.0% (4/4)
+# Core utilization: 100.0% (96/96) [background threads unbound]
   0 tuolumne1031   1 GPUs: rsmi0
   0 tuolumne1031  21 CPUs: 1-7,9-15,17-23
   1 tuolumne1031   1 GPUs: rsmi1
@@ -109,12 +112,13 @@ flux run -N1 -n4 -x ./tuolumne-map-gpu -loc
 ```
 
 ```bash
-$ flux run -N2 -n8 -x ./map-gpu -mem -loc
-# NUMA locality: 100.0% (168/168)
-# L3   locality:  33.3% (56/168)
-# GPU  locality: 100.0% (8/8)
-# NIC  locality: 100.0% (8/8)
-# MEM  locality: 100.0% (16384/16384)
+$ HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0 flux run -N2 -n8 -x ./map-gpu -mem -loc -proc
+# NUMA    locality: 100.0% (168/168)
+# L3      locality:  33.3% (56/168)
+# GPU     locality: 100.0% (8/8)
+# NIC     locality: 100.0% (8/8)
+# MEM     locality: 100.0% (16384/16384)
+# Core utilization:  87.5% (168/192)
   0 tuolumne1020   1 GPUs: rsmi0
   0 tuolumne1020   1 NICs: cxi0
   0 tuolumne1020  21 CPUs: 1-7,9-15,17-23
@@ -148,4 +152,3 @@ $ flux run -N2 -n8 -x ./map-gpu -mem -loc
   7 tuolumne1031  21 CPUs: 73-79,81-87,89-95
   7 tuolumne1031     NUMA: 3 Default{} 4KB
 ```
-

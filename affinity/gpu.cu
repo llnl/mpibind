@@ -63,22 +63,33 @@ int lookup_gpu_os_name(hwloc_topology_t topo, const char *pci_busid,
   return -1;
 }
 
-int get_gpu_count()
-{
-  /*
-     Surprinsingly, I must set 'count' to zero before
+int get_gpu_count(void) {
+  /* Surprinsingly, I must set 'count' to zero before
      passing it to cudaGetDeviceCount(&count)
      If CUDA_VISIBLE_DEVICES is set to '', calling
      this function will not set a value for count.
      Then, count will be used uninitialized and
-     most likely the program will segfault.
-  */
-  int count=0;
+     most likely the program will segfault */
+  int num_gpus = 0;
+  
+  if (cudaGetDeviceCount(&num_gpus) != cudaSuccess)
+    return 0;
 
-  if (cudaSuccess != cudaGetDeviceCount(&count))
-    fprintf(stderr, "GetDeviceCount failed\n");
-
-  return count;
+#if 1
+  /* Force full HSA/HIP runtime initialization before get_cpu_affinity() 
+     (inside #ifdef HAVE_GPUS, right after MPI_Sendrecv_replace()):
+     Calling cudaFree(0) (or calling get_gpu_count() + 
+     cudaDeviceGetPCIBusId()) triggers full ROCm/CUDA runtime 
+     initialization immediately after MPI_Init() */ 
+  if (num_gpus > 0) {
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess)
+      fprintf(stderr, "cudaDeviceSynchronize() failed: %s\n",
+	      cudaGetErrorString(err));
+  }
+#endif
+  
+  return num_gpus;
 }
 
 int get_gpu_pci_busid(int dev)
@@ -91,32 +102,6 @@ int get_gpu_pci_busid(int dev)
 
   return value;
 }
-
-
-int prev_get_gpu_affinity(char *buf)
-{
-  int count=0;
-  
-  if (cudaSuccess != cudaGetDeviceCount(&count))
-    fprintf(stderr, "GetDeviceCount failed\n");
-
-  int nc=0;
-  int i;
-  for (i=0; i<count; i++) {
-    // [domain]:[bus]:[device].[function]
-    char pcibusid[SHORT_STR_SIZE];
-    cudaError_t err = cudaDeviceGetPCIBusId(pcibusid, sizeof(pcibusid), i);
-    if ( err ) {
-      fprintf(stderr, "Get device PCI Bus ID failed");
-      return -1;
-    }
-    nc += sprintf(buf+nc, "%s ", pcibusid);    
-  }
-  nc += sprintf(buf+nc, "\n");
-
-  return nc;
-}
-
 
 int get_gpu_affinity(hwloc_topology_t topo, char *buf, int use_pci)
 {

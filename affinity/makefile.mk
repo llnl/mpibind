@@ -123,7 +123,7 @@ nic.o: nic.c
 	$(CC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
 
 loc.o: loc.c
-	$(CC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
+	mpicc $(CFLAGS) $(HWLOC_CFLAGS) -c $<
 
 gpu.cpp: gpu.cu
 	hipify-perl $< > $@
