@@ -251,6 +251,7 @@ int eval_cpu_locality(hwloc_topology_t topo,
  */
 int eval_core_utilization(hwloc_topology_t topo,
 			  hwloc_const_cpuset_t used_cpuset,
+			  int allowed_only,
                           MPI_Comm comm,
 			  int *used_cores, int *total_cores)
 {
@@ -307,11 +308,17 @@ int eval_core_utilization(hwloc_topology_t topo,
     /* Count total physical cores and how many intersect node_union */
     int total = 0;
     int used = 0;
+
+    hwloc_const_cpuset_t allowed = (allowed_only)
+      ? hwloc_topology_get_allowed_cpuset(topo) : NULL;
+
     hwloc_obj_t core = NULL;
     while ((core = hwloc_get_next_obj_by_type(topo, HWLOC_OBJ_CORE, core))
 	   != NULL) {
       if (!core->cpuset)
         continue;
+      if (allowed && !hwloc_bitmap_intersects(allowed, core->cpuset))
+	continue;
       total++;
       if (hwloc_bitmap_intersects(node_union, core->cpuset)) {
         used++;

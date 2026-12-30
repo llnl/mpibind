@@ -7,7 +7,7 @@ CPUs, GPUs, NICs, and memory.
 ## Command-Line Options
 
 ```
-Usage: map [-mem] [-pci] [-loc] [-proc] [-help]
+Usage: map [-mem] [-pci] [-loc] [-proc] [-alloc] [-help]
 ```
 
 * `-mem`: Allocate memory pages and report NUMA policy, backing NUMA node, and page size.
@@ -17,8 +17,9 @@ Usage: map [-mem] [-pci] [-loc] [-proc] [-help]
    * **GPU & NIC**: Fraction of bound GPUs and active network interfaces sharing the worker's NUMA domain. 
    * **MEM** (when combined with `-mem`): Fraction of allocated pages placed on NUMA nodes local to the process's bound CPUs.
    * **Core utilization**: Fraction of physical cores across allocated nodes bound to compute threads (or all prcess threads when combined with `-proc`).
-* `-proc`: When combined with `-loc`, include process-wide CPU bindings (`HWLOC_CPUBIND_PROCESS`) in `Core utilization` to detect unbound runtime or background helper threads (e.g., ROCm/HSA signal threads when `HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0` is not set). 
-   
+* `-proc`: When combined with `-loc`, include process-wide CPU bindings (`HWLOC_CPUBIND_PROCESS`) in `Core utilization` to detect unbound runtime or background helper threads (e.g., ROCm/HSA signal threads when `HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0` is not set).
+* `-alloc`: When combined with `-loc`, evaluate `Core utilization` against only the cores allowed in the job's cgroup/allocation (`hwloc_topology_get_allowed_cpuset`) rather than all physical cores on the node.
+
 
 ## Building
 

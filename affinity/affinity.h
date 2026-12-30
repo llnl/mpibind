@@ -63,6 +63,7 @@ extern "C" {
 #ifdef MPI_VERSION
   int eval_core_utilization(hwloc_topology_t topo,
 			    hwloc_const_cpuset_t used_cpuset,
+			    int allowed_only,
 			    MPI_Comm comm,
 			    int *used_cores, int *total_cores);
 #endif

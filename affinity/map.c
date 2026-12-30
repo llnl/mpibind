@@ -15,7 +15,7 @@
 #include <sys/mman.h>
 #include "affinity.h"
 
-#define USAGE_STR "Usage: %s [-mem] [-pci] [-loc] [-proc] [-help]\n"
+#define USAGE_STR "Usage: %s [-mem] [-pci] [-loc] [-proc] [-alloc] [-help]\n"
 #define PRINT_FMT "# %-4s %11s: %5.1f%% (%ld/%ld)"
 #define MAX_DEVS 32
 
@@ -115,7 +115,7 @@ int main(int argc, char *argv[])
 
   /* Command-line options */
   int i;
-  int mem = 0, use_pci = 0, loc = 0, proc = 0;
+  int mem = 0, use_pci = 0, loc = 0, proc = 0, alloc_only = 0;
 
   for (i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-mem") == 0)
@@ -126,6 +126,8 @@ int main(int argc, char *argv[])
       loc = 1;
     else if (strcmp(argv[i], "-proc") == 0)
       proc = 1;
+    else if (strcmp(argv[i], "-alloc") == 0)
+      alloc_only = 1;
     else if (strcmp(argv[i], "-h") == 0 ||
 	     strcmp(argv[i], "-help") == 0) {
       if (rank == 0)
@@ -145,7 +147,12 @@ int main(int argc, char *argv[])
   /* Initialize hwloc topology once per MPI process */
   hwloc_topology_t topo;
   hwloc_topology_init(&topo);
-  hwloc_topology_set_io_types_filter(topo, HWLOC_TYPE_FILTER_KEEP_IMPORTANT);
+  /* Get the whole node, even the disallowed resources */
+  hwloc_topology_set_flags(topo,
+			   HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED);
+  /* Keep I/O devices, e.g., NIC and GPU */
+  hwloc_topology_set_io_types_filter(topo,
+				     HWLOC_TYPE_FILTER_KEEP_IMPORTANT);
   hwloc_topology_load(topo);
   hwloc_cpuset_t rank_used_cpuset = hwloc_bitmap_alloc();
 
@@ -340,8 +347,8 @@ int main(int argc, char *argv[])
 
     MPI_Barrier(MPI_COMM_WORLD);
     int cores_used = 0, cores_total = 0;
-    eval_core_utilization(topo, rank_used_cpuset, MPI_COMM_WORLD,
-			  &cores_used, &cores_total);
+    eval_core_utilization(topo, rank_used_cpuset, alloc_only,
+			  MPI_COMM_WORLD, &cores_used, &cores_total);
 
     long vals[LOC_NUM_VALS] =
       {
