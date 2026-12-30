@@ -67,20 +67,39 @@ int eval_pci_locality(hwloc_topology_t topo,
       continue;
     }
 
+    /* When eval_pci_locality() searches hwloc for 0000:02:00.1
+       (func == 1), if no exact (domain, bus, dev, func) PCIe
+       object exists in hwloc, fall back to matching
+       (domain, bus, dev, 0) (the physical base PCIe device
+       on the same socket/NUMA domain) */
     hwloc_obj_t pcidev = NULL;
     hwloc_obj_t matched = NULL;
+    hwloc_obj_t base_func0 = NULL;
     while ((pcidev = hwloc_get_next_pcidev(topo, pcidev)) != NULL) {
       if (pcidev->attr->pcidev.domain == domain &&
 	  pcidev->attr->pcidev.bus    == bus &&
-	  pcidev->attr->pcidev.dev    == dev &&
-	  pcidev->attr->pcidev.func   == func) {
-	matched = pcidev;
-	break;
+	  pcidev->attr->pcidev.dev    == dev) {
+	if (pcidev->attr->pcidev.func == func) {
+	  matched = pcidev;
+	  break;
+	}
+	if (pcidev->attr->pcidev.func == 0) {
+	  base_func0 = pcidev;
+	}
       }
     }
 
+    /* If an exact (domain, bus, dev, func) device was found,
+       matched is non-NULL and the block is skipped.
+       If no exact function match existed (!matched),
+       it checks base_func0: if base_func0 is found,
+       matched adopts it and proceeds; otherwise (!base_func0),
+       it executes continue to skip the unmapped PCIe ID */
     if (!matched) {
-      continue;
+      if (base_func0)
+        matched = base_func0;
+      else
+        continue;
     }
 
     valid++;

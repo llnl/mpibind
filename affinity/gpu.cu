@@ -26,6 +26,7 @@ int lookup_gpu_os_name(hwloc_topology_t topo, const char *pci_busid,
   
   hwloc_obj_t osdev = NULL;
   const char *fallback_drm = NULL;
+  unsigned part_idx = 0; 
   
   while ((osdev = hwloc_get_next_osdev(topo, osdev)) != NULL) {
     if (osdev->attr->osdev.type != HWLOC_OBJ_OSDEV_GPU || !osdev->name) {
@@ -37,13 +38,17 @@ int lookup_gpu_os_name(hwloc_topology_t topo, const char *pci_busid,
     while (parent && parent->type != HWLOC_OBJ_PCI_DEVICE) {
       parent = parent->parent;
     }
-    
-    if (parent &&
-	parent->attr->pcidev.domain == domain &&
-	parent->attr->pcidev.bus    == bus &&
-	parent->attr->pcidev.dev    == dev &&
-	parent->attr->pcidev.func   == func) {
-      
+
+    if (!parent ||
+	parent->attr->pcidev.domain != domain ||
+	parent->attr->pcidev.bus    != bus ||
+	parent->attr->pcidev.dev    != dev) {
+      continue;
+    }
+
+    /* Exact PCI function match (standard SPX mode 
+       or distinct PCI functions) */
+    if (parent->attr->pcidev.func == func) {
       /* Prefer rsmi<N> or nvml<N> over DRM names (card<N>/renderD<N>) */
       if (strncmp(osdev->name, "rsmi", 4) == 0 ||
 	  strncmp(osdev->name, "nvml", 4) == 0) {
@@ -54,12 +59,24 @@ int lookup_gpu_os_name(hwloc_topology_t topo, const char *pci_busid,
 	fallback_drm = osdev->name;
       }
     }
+    /* Partitioned GPU mode (TPX/CPX): 
+       all rsmi<N> partitions sit under func 0 */
+    else if (parent->attr->pcidev.func == 0 &&
+	     (strncmp(osdev->name, "rsmi", 4) == 0 ||
+	      strncmp(osdev->name, "nvml", 4) == 0)) {
+      if (part_idx == func) {
+	snprintf(out_name, len, "%s", osdev->name);
+	return 0;
+      }
+      part_idx++;
+    }
   }
   
   if (fallback_drm) {
     snprintf(out_name, len, "%s", fallback_drm);
     return 0;
   }
+  
   return -1;
 }
 
