@@ -16,7 +16,7 @@ Usage: map [-mem] [-pci] [-loc] [-proc] [-alloc] [-help]
    * **NUMA & L3**: Fraction of assigned logical CPUs sharing each worker's home NUMA and L3 cache domain.
    * **GPU & NIC**: Fraction of bound GPUs and active network interfaces sharing the worker's NUMA domain. 
    * **MEM** (when combined with `-mem`): Fraction of allocated pages placed on NUMA nodes local to the process's bound CPUs.
-   * **Core utilization**: Fraction of physical cores across allocated nodes bound to compute threads (or all prcess threads when combined with `-proc`).
+   * **Core utilization**: Fraction of physical cores across allocated nodes bound to compute threads (or all process threads when combined with `-proc`).
 * `-proc`: When combined with `-loc`, include process-wide CPU bindings (`HWLOC_CPUBIND_PROCESS`) in `Core utilization` to detect unbound runtime or background helper threads (e.g., ROCm/HSA signal threads when `HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0` is not set).
 * `-alloc`: When combined with `-loc`, evaluate `Core utilization` against only the cores allowed in the job's cgroup/allocation (`hwloc_topology_get_allowed_cpuset`) rather than all physical cores on the node.
 
@@ -153,3 +153,36 @@ $ HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0 flux run -N2 -n8 -x ./map-gpu -mem -loc -pro
   7 tuolumne1031  21 CPUs: 73-79,81-87,89-95
   7 tuolumne1031     NUMA: 3 Default{} 4KB
 ```
+
+```bash
+$ flux run -N1 -n4 -x ./map-gpu -loc 
+# NUMA    locality: 100.0% (56/56)
+# L3      locality:  50.0% (28/56)
+# GPU     locality: 100.0% (8/8)
+# Core utilization:  87.5% (56/64)
+  0 frontier00088  14 CPUs: 1-7,9-15
+  0 frontier00088   2 GPUs: rsmi4 rsmi5
+  1 frontier00088  14 CPUs: 17-23,25-31
+  1 frontier00088   2 GPUs: rsmi2 rsmi3
+  2 frontier00088  14 CPUs: 33-39,41-47
+  2 frontier00088   2 GPUs: rsmi6 rsmi7
+  3 frontier00088  14 CPUs: 49-55,57-63
+  3 frontier00088   2 GPUs: rsmi0 rsmi1
+```
+
+```bash
+$ flux run -N1 -n4 -x ./map-gpu -loc -alloc
+# NUMA    locality: 100.0% (56/56)
+# L3      locality:  50.0% (28/56)
+# GPU     locality: 100.0% (8/8)
+# Core utilization: 100.0% (56/56)
+  0 frontier00088  14 CPUs: 1-7,9-15
+  0 frontier00088   2 GPUs: rsmi4 rsmi5
+  1 frontier00088  14 CPUs: 17-23,25-31
+  1 frontier00088   2 GPUs: rsmi2 rsmi3
+  2 frontier00088  14 CPUs: 33-39,41-47
+  2 frontier00088   2 GPUs: rsmi6 rsmi7
+  3 frontier00088  14 CPUs: 49-55,57-63
+  3 frontier00088   2 GPUs: rsmi0 rsmi1
+```
+

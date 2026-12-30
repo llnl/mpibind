@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <limits.h>
+#include <libgen.h> /* for basename() */
 #include <hwloc.h>
 
 #define MAX_NICS 16
@@ -95,6 +96,38 @@ int scan_active_nics(char nics[MAX_NICS][NIC_NAME_LEN])
   return count;
 }
 
+static
+int lookup_nic_pci_sysfs(const char *nic_name, char *busid, size_t len)
+{
+  char sysfs_link[PATH_MAX];
+  char target[PATH_MAX];
+
+  if (strncmp(nic_name, "cxi", 3) == 0) {
+    snprintf(sysfs_link, sizeof(sysfs_link), "/sys/class/cxi/%s/device", nic_name);
+  } else {
+    snprintf(sysfs_link, sizeof(sysfs_link), "/sys/class/infiniband/%s/device", nic_name);
+  }
+
+  ssize_t n = readlink(sysfs_link, target, sizeof(target) - 1);
+  if (n <= 0) {
+    return -1;
+  }
+  target[n] = '\0';
+
+  /* Extract trailing "0000:c1:00.0" component from
+     "../../../0000:c1:00.0" */
+  const char *base = strrchr(target, '/');
+  base = base ? base + 1 : target;
+
+  unsigned domain, bus, dev, func;
+  if (sscanf(base, "%x:%x:%x.%x", &domain, &bus, &dev, &func) != 4) {
+    return -1;
+  }
+
+  snprintf(busid, len, "%04x:%02x:%02x.%01x", domain, bus, dev, func);
+  return 0;
+}
+
 /*
  * Maps logical NIC name (e.g., cxi0) to
  * PCIe Bus ID (e.g., 0000:01:00.0) via hwloc
@@ -119,7 +152,8 @@ int lookup_nic_pci_busid(hwloc_topology_t topo, const char *nic_name,
       }
     }
   }
-  return -1;
+
+  return lookup_nic_pci_sysfs(nic_name, busid, len);
 }
 
 /*
