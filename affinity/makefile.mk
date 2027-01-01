@@ -38,7 +38,33 @@
 
 # HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0 flux run -N2 -n8 -x mpibind/affinity/map-gpu -pci | sort
 
-CFLAGS       = -Wall -Werror
+MPICC ?= mpicc
+
+ifneq ($(MAKECMDGOALS),clean)
+  # Detect if MPI bundles hwloc v1 symbols (T hwloc_bitmap_and)
+  # or links libhwloc.so.5
+  MPI_LIB_DIR := $(shell $(MPICC) -show 2>/dev/null | \
+    grep -oE '/[^ ]+/lib(64)?' | head -n1)
+  MPI_USES_HWLOC_V1 := $(shell \
+    (nm -D "$(MPI_LIB_DIR)/libmpi.so" 2>/dev/null | \
+    grep -q ' T hwloc_bitmap_and' || \
+    ldd "$(MPI_LIB_DIR)/libmpi.so" 2>/dev/null | \
+    grep -q 'libhwloc\.so\.5') && echo 1)
+
+  ifeq ($(MPI_USES_HWLOC_V1),1)
+    OPENMPI_MPICC := $(shell bash -lc 'module load openmpi >/dev/null 2>&1 && command -v $(notdir $(MPICC))' 2>/dev/null)
+    ifneq ($(OPENMPI_MPICC),)
+      ifeq ($(MAKELEVEL),0)
+        $(warning MPI with hwloc v1 detected; building with $(OPENMPI_MPICC). Make sure to run 'module load openmpi' in your shell before running)
+      endif
+      MPICC := $(OPENMPI_MPICC)
+    else
+      $(error MPI with hwloc v1 detected (incompatible with hwloc v2). Please switch to a compatible MPI module (e.g., Open MPI or MPICH) before building)
+    endif
+  endif
+endif
+
+CFLAGS       = -Wall -Werror # -g -O0
 LDFLAGS      = -lnuma $(HWLOC_LIBS)
 HIP_LDFLAGS  = -L$(shell hipconfig --path)/lib -lamdhip64 -lstdc++
 CUDA_LIBDIR  = $(shell dirname $$(which nvcc))/../lib64
@@ -84,9 +110,15 @@ endif
 
 PROGS = $(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
 
-all: $(PROGS)
+all:
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) clean
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) $(PROGS)
 
-mach: $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
+mach:
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) clean
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
+
+.PHONY: all mach clean
 
 
 # Link with mpicc (Intel compiler) to use libiomp5 instead of libgomp.
@@ -94,24 +126,24 @@ mach: $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX)
 # This requires manually linking CUDA runtime libraries (-lcudart -lcuda).
 $(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX) $(MACH)-$(PROG_NAME)$(OMP_SUFFIX)$(GPU_SUFFIX): $(PROG_NAME).o $(OBJS)
 ifneq ($(strip $(WITH_AMD_GPUS)),)
-	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
+	$(MPICC) $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(HIP_LDFLAGS)
 else ifneq ($(strip $(WITH_NVIDIA_GPUS)),)
-	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(CUDA_LDFLAGS)
+	$(MPICC) $(OMP_FLAGS) $^ -o $@ $(LDFLAGS) $(CUDA_LDFLAGS)
 else
-	mpicc $(OMP_FLAGS) $^ -o $@ $(LDFLAGS)
+	$(MPICC) $(OMP_FLAGS) $^ -o $@ $(LDFLAGS)
 endif
 
 ifneq ($(strip $(WITH_AMD_GPUS)),)
 gpu.o: gpu.cpp affinity.h
-	hipcc -c $<
+	hipcc $(HWLOC_CFLAGS) -c $<
 else
 gpu.o: gpu.cu affinity.h
-	nvcc --Werror all-warnings -x cu -c $<
+	nvcc --Werror all-warnings -x cu $(HWLOC_CFLAGS) -c $<
 endif
 
 # Compile map.c with mpicc (Intel compiler) to avoid libgomp affinity issues
 $(PROG_NAME).o: $(PROG_NAME).c affinity.h
-	mpicc $(CFLAGS) $(GPU_FLAGS) $(OMP_FLAGS) -c $<
+	$(MPICC) $(CFLAGS) $(GPU_FLAGS) $(OMP_FLAGS) -c $<
 
 cpu.o: cpu.c
 	$(CC) $(CFLAGS) -c $<
@@ -123,7 +155,7 @@ nic.o: nic.c
 	$(CC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
 
 loc.o: loc.c
-	mpicc $(CFLAGS) $(HWLOC_CFLAGS) -c $<
+	$(MPICC) $(CFLAGS) $(HWLOC_CFLAGS) -c $<
 
 gpu.cpp: gpu.cu
 	hipify-perl $< > $@
