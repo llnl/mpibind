@@ -70,12 +70,6 @@ SPANK_PLUGIN(mpibind, 2);
  */
 
 /*
- * Todo: I don't think the exclusive_only option
- * is relevant any longer. Need to check and compare
- * with how S_ALLOC_CORES work
- */
-
-/*
  * S_ALLOC_CORES can be one of:
  * (1) S_JOB_ALLOC_CORES
  *     mpibind will use all the cores allocated to the job,

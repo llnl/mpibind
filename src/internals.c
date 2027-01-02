@@ -3,6 +3,7 @@
  * Lawrence Livermore National Laboratory
  ******************************************************/
 #include <stdlib.h>
+#include <stdarg.h>
 #include <ctype.h>
 #include <hwloc.h>
 #include "mpibind.h"
@@ -35,6 +36,102 @@ void distrib(int wks, int doms, int *wk_arr) {
       wk_arr[i] = avg;
 }
 
+
+/*
+ * Append formatted text, update nc with the number of characters
+ * that would have been written (like snprintf).
+ * Returns 0 on success, -1 on encoding error.
+ *
+ * nc can grow beyond 'size' to represent the would-be length
+ * (consistent with snprintf behavior). The caller must not dereference
+ * buf + nc unless nc < size.
+ */
+int appendf(char *buf, size_t size, size_t *nc, const char *fmt, ...)
+{
+  va_list ap;
+  int written;
+
+  va_start(ap, fmt);
+
+  /* If there's space, write into the remaining buffer; otherwise pass 0
+   * so vsnprintf still returns the would-be size. vsnprintf requires a
+   * nonzero size to write; passing 0 is OK on most platforms, but to be
+   * portable, we call vsnprintf with size - *nc when > 0, otherwise 0. */
+  if (*nc < size)
+    written = vsnprintf(buf + *nc, size - *nc, fmt, ap);
+  else
+    /* No space: compute would-be length by writing to a
+       zero-length buffer */
+    written = vsnprintf(NULL, 0, fmt, ap);
+
+  va_end(ap);
+
+  if (written < 0)
+    return -1;
+
+  /* cumulative would-be length */
+  *nc += (size_t)written;
+
+  return 0;
+}
+
+/*
+ * Wrapper for hwloc_bitmap_list_snprintf behavior: call it and update nc.
+ * hwloc_bitmap_list_snprintf(buf, len, bm) returns the number of characters
+ * that would have been written (like snprintf). We treat it similarly.
+ */
+int append_bitmap(char *buf, size_t size, size_t *nc, hwloc_bitmap_t bm)
+{
+  int written;
+
+  if (*nc < size)
+    written = hwloc_bitmap_list_snprintf(buf + *nc, size - *nc, bm);
+  else
+    written = hwloc_bitmap_list_snprintf(NULL, 0, bm);
+
+  if (written < 0)
+    return -1;
+
+  *nc += (size_t)written;
+
+  return 0;
+}
+
+
+/*
+ * Remove trailing character 'ch' from logical output.
+ *
+ * - buf: destination buffer
+ * - size: buffer size
+ * - nc: cumulative would-be length (snprintf semantics)
+ * - ch: character to remove (e.g., ',')
+ *
+ * Behavior:
+ *   - If nc == 0 → nothing happens
+ *   - Always decrements *nc if the last logical character == ch
+ *   - If the character was physically written into buf,
+ *     it removes it from buf as well
+ */
+void rm_trailing_char(char *buf, size_t size, size_t *nc, char ch)
+{
+  if (*nc == 0)
+    return;
+
+  /* Check logical last character */
+  if ((size_t)(*nc - 1) < size) {
+    /* Character was written into buffer */
+    if (buf[*nc - 1] == ch) {
+      buf[*nc - 1] = '\0';
+      (*nc)--;
+    }
+  } else {
+    /* Truncated case: last character not in buffer,
+       but logically present */
+    (*nc)--;
+  }
+}
+
+
 /*
  * Print an array on one line starting with 'head'
  */
@@ -42,11 +139,11 @@ void distrib(int wks, int doms, int *wk_arr) {
 static
 void print_array(int *arr, int size, char *label)
 {
-  int i, nc=0;
+  size_t nc = 0;
   char str[LONG_STR_SIZE];
 
-  for (i=0; i<size; i++)
-    nc += snprintf(str+nc, sizeof(str)-nc, "[%d]=%d ", i, arr[i]);
+  for (int i=0; i<size; i++)
+    appendf(str, sizeof(str), &nc, "[%d]=%d ", i, arr[i]);
 
   PRINT("%s: %s\n", label, str);
 }
@@ -80,23 +177,26 @@ hwloc_obj_t get_pci_busid(hwloc_obj_t dev, char *busid, int size)
  * Input:
  *   root: A normal object (not numa, io, or misc object).
  * Output:
- *   gpus: The co-processors reachable from the root.
+ *   out: The devices of type dev_type, e.g., DEV_GPU,
+ *        reachable from the root.
  */
 static
-int get_gpus(hwloc_topology_t topo,
-	     struct device **devs, int ndevs,
-	     hwloc_obj_t root, hwloc_bitmap_t gpus)
+int get_devices(hwloc_topology_t topo,
+		struct device **devs, int ndevs,
+		hwloc_obj_t root, int dev_type,
+		hwloc_bitmap_t out)
 {
   int i;
-  hwloc_bitmap_zero(gpus);
+  hwloc_bitmap_zero(out);
 
   for (i=0; i<ndevs; i++)
-    if (devs[i]->type == DEV_GPU &&
+    if (devs[i]->type == dev_type &&
 	hwloc_obj_is_in_subtree(topo, devs[i]->ancestor, root))
-      hwloc_bitmap_set(gpus, i);
+      hwloc_bitmap_set(out, i);
 
-  return hwloc_bitmap_weight(gpus);
+  return hwloc_bitmap_weight(out);
 }
+
 
 /*
  * Fill buckets with elements
@@ -459,38 +559,36 @@ void cpu_match(hwloc_topology_t topo, hwloc_obj_t root, int ntasks,
  *            assigned to task i.
  */
 static
-void gpu_match(hwloc_topology_t topo,
-	       struct device **devs, int ndevs,
-               hwloc_obj_t root, int ntasks,
-	       hwloc_bitmap_t *gpus_pt)
+void device_match(hwloc_topology_t topo,
+		  struct device **all_devs, int all_ndevs,
+		  hwloc_obj_t root, int ntasks, int dev_type,
+		  hwloc_bitmap_t *out)
 {
-  hwloc_bitmap_t gpus;
-  int i, devid, num_gpus;
-  int *elems;
-
   /* Get the GPUs of this NUMA */
-  gpus = hwloc_bitmap_alloc();
-  num_gpus = get_gpus(topo, devs, ndevs, root, gpus);
+  hwloc_bitmap_t bm = hwloc_bitmap_alloc();
+  int ndevs = get_devices(topo, all_devs, all_ndevs, root, dev_type, bm);
 #if VERBOSE >=2
-  PRINT("Num GPUs for this NUMA domain: %d\n", num_gpus);
+  PRINT("Num devices for this NUMA domain: %d\n", ndevs);
 #endif
 
-  /* Distribute GPUs among tasks */
-  if (num_gpus > 0) {
-    /* Get the GPUs in elems[] for fill_in_buckets */
-    elems = calloc(num_gpus, sizeof(int));
-    i = 0;
-    hwloc_bitmap_foreach_begin(devid, gpus) {
-      elems[i++] = devid;
+  /* Distribute devices among tasks */
+  if (ndevs > 0) {
+    /* Put devices into an array for processing with fill_in_buckets */
+    int devid, i = 0;
+    int *devices = calloc(ndevs, sizeof(int));
+    hwloc_bitmap_foreach_begin(devid, bm) {
+      devices[i++] = devid;
     } hwloc_bitmap_foreach_end();
 
-    fill_in_buckets(elems, num_gpus, gpus_pt, ntasks);
+    fill_in_buckets(devices, ndevs, out, ntasks);
 
-    free(elems);
+    free(devices);
   }
 
-  hwloc_bitmap_free(gpus);
+  hwloc_bitmap_free(bm);
 }
+
+
 
 /*
  * Compare the indices of an int array
@@ -627,20 +725,15 @@ int distrib_mem_hierarchy(hwloc_topology_t topo,
 			  int gpu_optim, int smt,
 			  int *nthreads_pt,
 			  hwloc_bitmap_t *cpus_pt,
-			  hwloc_bitmap_t *gpus_pt)
+			  hwloc_bitmap_t *gpus_pt,
+			  hwloc_bitmap_t *nics_pt)
 {
-  int i, j, num_numas, nt, np, task_offset;
-  int *ntasks_per_numa;
-  hwloc_obj_t obj;
-  hwloc_bitmap_t io_numa_os_ids = NULL;
-
   /* Distribute tasks over numa domains.
      Use the number of compute units within each NUMA
      to balance the tasks accordingly */
-#if 1
-  num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
+  int num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
   int *cus_per_numa = calloc(num_numas, sizeof(int));
-  ntasks_per_numa = calloc(num_numas, sizeof(int));
+  int *ntasks_per_numa = calloc(num_numas, sizeof(int));
 
   if (gpu_optim)
     num_gpus_per_numa(topo, devs, ndevs, num_numas, cus_per_numa);
@@ -652,47 +745,18 @@ int distrib_mem_hierarchy(hwloc_topology_t topo,
 
   num_tasks_per_numa(ntasks, num_numas, cus_per_numa, ntasks_per_numa);
   free(cus_per_numa);
-#else
-  /* Previous method was to distribute tasks over NUMAs evenly */
-  if (gpu_optim) {
-    io_numa_os_ids = hwloc_bitmap_alloc();
-    //num_numas = numas_wgpus(topo, io_numa_os_ids);
-    num_numas = numas_wgpus(devs, ndevs, io_numa_os_ids);
-    /* Verbose */
-#if VERBOSE >=2
-    char str[LONG_STR_SIZE];
-    hwloc_bitmap_list_snprintf(str, sizeof(str), io_numa_os_ids);
-    PRINT("%d NUMA domains (for GPUs): %s\n", num_numas, str);
-#endif
-  } else
-    num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
-
-  if (num_numas <= 0) {
-    fprintf(stderr, "Error: No viable NUMA domains\n");
-    return 1;
-  }
-
-  ntasks_per_numa = calloc(num_numas, sizeof(int));
-  distrib(ntasks, num_numas, ntasks_per_numa);
-#endif
 
 #if VERBOSE >=1
   print_array(ntasks_per_numa, num_numas, "ntasks_per_numa");
 #endif
 
   /* For each NUMA, get the CPUs and GPUs per task */
-  i = 0;
-  obj = NULL;
-  task_offset = 0;
+  int nt, np;
+  int i = 0;
+  hwloc_obj_t obj = NULL;
+  int task_offset = 0;
   while ((obj=hwloc_get_next_obj_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE,
 					  obj)) != NULL) {
-#if 0
-    /* Previous method */
-    if (gpu_optim)
-      if (!hwloc_bitmap_isset(io_numa_os_ids, obj->os_index))
-	continue;
-#endif
-
     /* Get the cpuset for each task assigned to this NUMA */
     nt = nthreads;
     np = ntasks_per_numa[i++];
@@ -706,19 +770,22 @@ int distrib_mem_hierarchy(hwloc_topology_t topo,
 
     /* The calculated num threads is the same for all tasks in this NUMA,
        it may be different for other NUMAs */
-    for (j=0; j<np; j++)
+    for (int j=0; j<np; j++)
       nthreads_pt[j+task_offset] = nt;
 
-    /* Get the gpuset for each task assigned to this NUMA */
-    gpu_match(topo, devs, ndevs, obj->parent, np, gpus_pt+task_offset);
+    /* Get the devices for each task assigned to this NUMA */
+    /* GPUs */
+    device_match(topo, devs, ndevs, obj->parent,
+		 np, DEV_GPU, gpus_pt+task_offset);
+    /* NICs */
+    device_match(topo, devs, ndevs, obj->parent,
+		 np, DEV_NIC, nics_pt+task_offset);
 
     task_offset+=np;
   }
 
   /* Clean up */
   free(ntasks_per_numa);
-  if (gpu_optim)
-    hwloc_bitmap_free(io_numa_os_ids);
 
   return 0;
 }
@@ -737,26 +804,18 @@ static
 int distrib_greedy(hwloc_topology_t topo,
                    struct device **devs, int ndevs,
                    int ntasks, int nthreads, int *nthreads_pt,
-		   hwloc_bitmap_t *cpus_pt, hwloc_bitmap_t *gpus_pt)
+		   hwloc_bitmap_t *cpus_pt,
+		   hwloc_bitmap_t *gpus_pt,
+		   hwloc_bitmap_t *nics_pt)
 {
-  int i, task, num_numas;
-  int *numas_per_task;
-  hwloc_obj_t obj;
-  hwloc_bitmap_t gpus;
-
-  for (i=0; i<ntasks; i++) {
-    hwloc_bitmap_zero(cpus_pt[i]);
-    hwloc_bitmap_zero(gpus_pt[i]);
-  }
-
-  num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
+  int num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
   if (num_numas <= 0) {
     fprintf(stderr, "Error: No viable NUMA domains\n");
     return 1;
   }
 
-  /* I know that this case has less tasks than NUMAs */
-  numas_per_task = malloc(ntasks * sizeof(int));
+  /* This case has less tasks than NUMAs */
+  int *numas_per_task = malloc(ntasks * sizeof(int));
   distrib(num_numas, ntasks, numas_per_task);
   /* Verbose */
 #if VERBOSE >=1
@@ -764,13 +823,14 @@ int distrib_greedy(hwloc_topology_t topo,
 #endif
 
 #if VERBOSE >= 2
-  char str1[SHORT_STR_SIZE], str2[SHORT_STR_SIZE];
+  char str1[SHORT_STR_SIZE], str2[SHORT_STR_SIZE], str3[SHORT_STR_SIZE];
 #endif
 
-  i = 0;
-  obj = NULL;
-  task = 0;
-  gpus = hwloc_bitmap_alloc();
+  int i = 0;
+  int task = 0;
+  hwloc_obj_t obj = NULL;
+  hwloc_bitmap_t gpus = hwloc_bitmap_alloc();
+  hwloc_bitmap_t nics = hwloc_bitmap_alloc();
   while ((obj=hwloc_get_next_obj_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE,
 					  obj)) != NULL) {
     /* Get the CPUs */
@@ -782,13 +842,17 @@ int distrib_greedy(hwloc_topology_t topo,
        an L3 cache, which is one level down from the object that
        contains the NUMA domain (Group). get_gpus() now looks
        for the GPUs down the tree from the given root */
-    get_gpus(topo, devs, ndevs, obj->parent, gpus);
+    get_devices(topo, devs, ndevs, obj->parent, DEV_GPU, gpus);
     hwloc_bitmap_or(gpus_pt[task], gpus_pt[task], gpus);
+    get_devices(topo, devs, ndevs, obj->parent, DEV_NIC, nics);
+    hwloc_bitmap_or(nics_pt[task], nics_pt[task], nics);
 
 #if VERBOSE >= 2
     hwloc_bitmap_list_snprintf(str1, sizeof(str1), obj->parent->cpuset);
     hwloc_bitmap_list_snprintf(str2, sizeof(str2), gpus);
-    PRINT("task %d numa %d gpus %s cpus %s\n", task, i, str2, str1);
+    hwloc_bitmap_list_snprintf(str3, sizeof(str3), nics);
+    PRINT("task %d numa %d gpus %s nics %s cpus %s\n",
+	  task, i, str2, str3, str1);
     print_obj(obj->parent, 1);
 #endif
 
@@ -804,6 +868,7 @@ int distrib_greedy(hwloc_topology_t topo,
 
   /* Clean up */
   hwloc_bitmap_free(gpus);
+  hwloc_bitmap_free(nics);
   free(numas_per_task);
 
   return 0;
@@ -1146,39 +1211,36 @@ int discover_devices(hwloc_topology_t topo,
   return index;
 }
 
-/*
- * The visible GPUs on the system have their
- * visible devices ID set to a non-negative integer.
- */
-int get_num_gpus(struct device **devs, int ndevs)
+int get_num_devices(struct device **devs, int ndevs, int dev_type)
 {
-  int i, count=0;
+  int count = 0;
 
-  for (i=0; i<ndevs; i++)
-    if (devs[i]->type == DEV_GPU)
+  for (int i = 0; i < ndevs; i++)
+    if (devs[i]->type == dev_type)
       count++;
 
   return count;
 }
 
-int get_gpu_vendor_id(struct device **devs, int ndevs)
+
+int get_dev_vendor_id(struct device **devs, int ndevs, int dev_type)
 {
   int i, vendor=-1;
 
   for (i=0; i<ndevs; i++)
-    if (devs[i]->type == DEV_GPU)
+    if (devs[i]->type == dev_type)
       vendor = devs[i]->vendor_id;
 
   return vendor;
 }
 
-char* get_gpu_vendor(struct device **devs, int ndevs)
+char* get_dev_vendor(struct device **devs, int ndevs, int dev_type)
 {
   int i;
   char* vendor=NULL;
 
   for (i=0; i<ndevs; i++)
-    if (devs[i]->type == DEV_GPU)
+    if (devs[i]->type == dev_type)
       vendor = devs[i]->vendor;
 
   return vendor;
@@ -1193,29 +1255,28 @@ int mpibind_distrib(hwloc_topology_t topo,
 		    int greedy, int gpu_optim, int smt,
 		    int *nthreads_pt,
 		    hwloc_bitmap_t *cpus_pt,
-		    hwloc_bitmap_t *gpus_pt)
+		    hwloc_bitmap_t *gpus_pt,
+		    hwloc_bitmap_t *nics_pt)
 {
-  int rc, num_numas;
-
-  num_numas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
-  //printf("num_numas=%d\n", num_numas);
-
-#if 0
-  if (greedy && ntasks==1) {
-    nthreads_pt[0] = nthreads;
-    greedy_singleton(topo, nthreads_pt, smt, cpus_pt[0], gpus_pt[0]);
-    return 0;
-  }
+  int nnumas = hwloc_get_nbobjs_by_depth(topo, HWLOC_TYPE_DEPTH_NUMANODE);
+  int ngpus = get_num_devices(devs, ndevs, DEV_GPU);
+#if VERBOSE >=1
+  printf("nnumas=%d ngpus=%d\n", nnumas, ngpus);
 #endif
 
-  if (greedy && ntasks < num_numas)
+  /* When greedy is requested, either condition needs to be met
+     to enter this mode:
+     1. No GPUs: Num tasks < Num NUMAs
+     2. With GPUs: Num tasks < Num NUMAs && Num tasks < Num GPUs */
+  int rc;
+  if (greedy && ntasks < nnumas && (!ngpus || ntasks < ngpus))
     rc = distrib_greedy(topo, devs, ndevs,
 			ntasks, nthreads,
-			nthreads_pt, cpus_pt, gpus_pt);
+			nthreads_pt, cpus_pt, gpus_pt, nics_pt);
   else
     rc = distrib_mem_hierarchy(topo, devs, ndevs,
 			       ntasks, nthreads, gpu_optim, smt,
-			       nthreads_pt, cpus_pt, gpus_pt);
+			       nthreads_pt, cpus_pt, gpus_pt, nics_pt);
 
   return rc;
 }
@@ -1271,20 +1332,31 @@ const hwloc_bitmap_t get_core_cpuset(hwloc_topology_t topo, int pu)
  *   Remove the partial line or
  *   Overwrite it with [...] if there's space
  */
-void terminate_str(char *buf, int size)
+void terminate_str(char *buf, size_t size)
 {
-  /* Look for the beginning of the last line */
-  int ch = '\n';
-  char *ptr = strrchr(buf, ch) + 1;
-  int nchars = buf+size - ptr;
-#if DEBUG >=1
-  fprintf(OUT_STREAM, "terminate_str: nchars=%d last='%s'\n", nchars, ptr);
-#endif
-  if (nchars > 6)
-    snprintf(ptr, nchars, "[...]\n");
-  else
+  if (buf == NULL || size == 0)
+    return;
+
+  /* Ensure there is a terminator in-bounds */
+  buf[size - 1] = '\0';
+
+  /* Find start of last line */
+  char *ptr = strrchr(buf, '\n');
+  ptr = (ptr != NULL) ? (ptr + 1) : buf;
+
+  /* Includes space for '\0' */
+  size_t nchars = (size_t)((buf + size) - ptr);
+
+  /* Need 6 chars + '\0' = 7 bytes */
+  if (nchars > 6) {
+    memcpy(ptr, "[...]\n", 6);
+    ptr[6] = '\0';
+  } else {
+    /* Not enough room for the marker; best effort: empty last line */
     ptr[0] = '\0';
+  }
 }
+
 
 /*
  * Trim leading/trailing white space from a string

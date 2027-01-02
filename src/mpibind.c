@@ -5,10 +5,12 @@
 #include <hwloc.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>  /* INT_MAX */
 #include <inttypes.h>
 #include "mpibind.h"
 #include "mpibind-priv.h"
 #include "hwloc_utils.h"
+
 
 /*
  * Todo list:
@@ -34,25 +36,30 @@
  ************************************************/
 int get_smt_level(hwloc_topology_t topo);
 int discover_devices(hwloc_topology_t topo,
-      struct device **devs, int size);
-int get_num_gpus(struct device **devs, int ndevs);
+		     struct device **devs, int size);
+int get_num_devices(struct device **devs, int ndevs, int dev_type);
 int mpibind_distrib(hwloc_topology_t topo,
-      struct device **devs, int ndevs,
-		  int ntasks, int nthreads,
-		  int greedy, int gpu_optim, int smt,
-		  int *nthreads_pt,
-		  hwloc_bitmap_t *cpus_pt,
-		  hwloc_bitmap_t *gpus_pt);
+		    struct device **devs, int ndevs,
+		    int ntasks, int nthreads,
+		    int greedy, int gpu_optim, int smt,
+		    int *nthreads_pt,
+		    hwloc_bitmap_t *cpus_pt,
+		    hwloc_bitmap_t *gpus_pt,
+		    hwloc_bitmap_t *nics_pt);
 int device_key_snprint(char *buf, size_t size,
-      struct device *dev, int id_type);
-int get_gpu_vendor_id(struct device **devs, int ndevs);
-char* get_gpu_vendor(struct device **devs, int ndevs);
+		       struct device *dev, int id_type);
+int get_dev_vendor_id(struct device **devs, int ndevs, int dev_type);
+char* get_dev_vendor(struct device **devs, int ndevs, int dev_type);
 const hwloc_bitmap_t get_core_cpuset(hwloc_topology_t topo, int pu);
-void terminate_str(char *buf, int size);
+void terminate_str(char *buf, size_t size);
 int filter_topology(hwloc_topology_t topology);
 int numas_have_intersecting_cpus(hwloc_topology_t topo);
 int restrict_numas_with_intersecting_cpus(hwloc_topology_t topo);
 int check_topology(hwloc_topology_t topo);
+int appendf(char *buf, size_t size, size_t *nc, const char *fmt, ...);
+int append_bitmap(char *buf, size_t size, size_t *nc, hwloc_bitmap_t bm);
+void rm_trailing_char(char *buf, size_t size, size_t *nc, char ch);
+
 
 /*********************************************
  * Public interface of mpibind.
@@ -93,6 +100,7 @@ int mpibind_init(mpibind_t **handle)
   hdl->nthreads = NULL;
   hdl->cpus = NULL;
   hdl->gpus = NULL;
+  hdl->nics = NULL;
   hdl->gpus_usr = NULL;
   hdl->cpus_usr = NULL;
 
@@ -134,9 +142,11 @@ int mpibind_finalize(mpibind_t *hdl)
   for (i=0; i<hdl->ntasks; i++) {
     hwloc_bitmap_free(hdl->cpus[i]);
     hwloc_bitmap_free(hdl->gpus[i]);
+    hwloc_bitmap_free(hdl->nics[i]);
   }
   free(hdl->cpus);
   free(hdl->gpus);
+  free(hdl->nics);
   free(hdl->nthreads);
 
   /* Release I/O devices structure */
@@ -410,8 +420,21 @@ int mpibind_get_num_gpus(mpibind_t *handle)
   if (handle == NULL)
     return -1;
 
-  return get_num_gpus(handle->devs, handle->ndevs);
+  return get_num_devices(handle->devs, handle->ndevs, DEV_GPU);
 }
+
+
+/*
+ * Get the number of NICs in the system/allocation.
+ */
+int mpibind_get_num_nics(mpibind_t *handle)
+{
+  if (handle == NULL)
+    return -1;
+
+  return get_num_devices(handle->devs, handle->ndevs, DEV_NIC);
+}
+
 
 /*
  * Get the hwloc loaded topology used by mpibind so that
@@ -643,24 +666,30 @@ int mpibind(mpibind_t *hdl)
 #endif
 
   /* If there's no GPUs, mapping should be CPU-guided */
-  gpu_optim = ( get_num_gpus(hdl->devs, hdl->ndevs) ) ? 1 : 0;
+  gpu_optim = (get_num_devices(hdl->devs, hdl->ndevs, DEV_GPU)) ? 1 : 0;
   gpu_optim &= hdl->gpu_optim;
 
   /* Allocate space to store the resulting mapping */
   hdl->nthreads = calloc(hdl->ntasks, sizeof(int));
   hdl->cpus = calloc(hdl->ntasks, sizeof(hwloc_bitmap_t));
   hdl->gpus = calloc(hdl->ntasks, sizeof(hwloc_bitmap_t));
+  hdl->nics = calloc(hdl->ntasks, sizeof(hwloc_bitmap_t));
   for (i=0; i<hdl->ntasks; i++) {
+    /* Allocate empty (zeroed) bitmaps */
     hdl->cpus[i] = hwloc_bitmap_alloc();
     hdl->gpus[i] = hwloc_bitmap_alloc();
+    hdl->nics[i] = hwloc_bitmap_alloc();
   }
 
 #if VERBOSE >= 1
   PRINT("Input: tasks %d threads %d greedy %d smt %d\n",
 	hdl->ntasks, hdl->in_nthreads, hdl->greedy, hdl->smt);
   PRINT("GPUs: count %d optim %d vendor %s\n",
-	get_num_gpus(hdl->devs, hdl->ndevs), gpu_optim,
-	get_gpu_vendor(hdl->devs, hdl->ndevs));
+	get_num_devices(hdl->devs, hdl->ndevs, DEV_GPU), gpu_optim,
+	get_dev_vendor(hdl->devs, hdl->ndevs, DEV_GPU));
+  PRINT("NICs: count %d vendor %s\n",
+	get_num_devices(hdl->devs, hdl->ndevs, DEV_NIC),
+	get_dev_vendor(hdl->devs, hdl->ndevs, DEV_NIC));
 #endif
 
   /* Calculate the mapping.
@@ -669,7 +698,8 @@ int mpibind(mpibind_t *hdl)
   rc = mpibind_distrib(hdl->topo, hdl->devs, hdl->ndevs,
 		       hdl->ntasks, hdl->in_nthreads,
 		       hdl->greedy, gpu_optim, hdl->smt,
-		       hdl->nthreads, hdl->cpus, hdl->gpus);
+		       hdl->nthreads, hdl->cpus, hdl->gpus,
+		       hdl->nics);
 
   /* Finally, populate hdl->cpus_usr */
   hdl->cpus_usr = calloc(hdl->ntasks, sizeof(int *));
@@ -769,6 +799,7 @@ int mpibind_pop_cores_ptask(mpibind_t *handle, int taskid, int ncores)
   return 0;
 }
 
+
 /*
  * Print the mapping for a given task to a string.
  */
@@ -778,75 +809,119 @@ int mpibind_mapping_ptask_snprint(char *buf, size_t size,
   if (handle == NULL || taskid < 0 || taskid >= handle->ntasks)
     return -1;
 
-  int j, nc=0;
-  /* The number of threads */
-  nc += snprintf(buf+nc, size-nc, "mpibind: task %3d nths %2d gpus ",
-                 taskid, handle->nthreads[taskid]);
+  size_t nc = 0;
 
-  /* The GPUs */
-  if (handle->gpus_usr == NULL) {
-    /* The user did not specify the type of IDs to use:
-       Use the mpibind IDs */
-    if (size <= nc)
-      return nc;
-    nc += hwloc_bitmap_list_snprintf(buf+nc, size-nc, handle->gpus[taskid]);
-  } else {
+  /* Header + num threads */
+  if (appendf(buf, size, &nc,
+	      "mpibind: task %3d nths %2d",
+	      taskid, handle->nthreads[taskid]) < 0)
+    return -1;
+
+  /* GPUs */
+  int ndevs;
+  char **gpus = mpibind_get_gpus_ptask(handle, taskid, &ndevs);
+  if (ndevs > 0) {
+    if (appendf(buf, size, &nc, " gpus ") < 0)
+      return -1;
+
     /* Use the user-specified IDs (stored in gpus_usr) */
-    for (j=0; j<hwloc_bitmap_weight(handle->gpus[taskid]); j++) {
-      if (size <= nc)
-	return nc;
-      nc += snprintf(buf+nc, size-nc, "%s,", handle->gpus_usr[taskid][j]);
-    }
-    if (buf[nc-1] == ',')
-      nc--;
+    for (int j = 0; j < ndevs; j++)
+      if (appendf(buf, size, &nc, "%s,", gpus[j]) < 0)
+	return -1;
+
+    /* Remove trailing comma */
+    rm_trailing_char(buf, size, &nc, ',');
   }
 
-  /* The CPUs */
-  if (size <= nc)
-    return nc;
-  nc += snprintf(buf+nc, size-nc, " cpus ");
-  if (size > nc)
-    nc += hwloc_bitmap_list_snprintf(buf+nc, size-nc, handle->cpus[taskid]);
+  /* NICs */
+  ndevs = hwloc_bitmap_weight(handle->nics[taskid]);
+  if (ndevs > 0) {
+    if (appendf(buf, size, &nc, " nics ") < 0)
+      return -1;
+
+    unsigned int val;
+    hwloc_bitmap_foreach_begin(val, handle->nics[taskid]) {
+      if (appendf(buf, size, &nc, "%d,",
+		  handle->devs[val]->smi) < 0)
+	return -1;
+    } hwloc_bitmap_foreach_end();
+
+    /* Remove trailing comma */
+    rm_trailing_char(buf, size, &nc, ',');
+  }
+
+  /* CPUs */
+  if (appendf(buf, size, &nc, " cpus ") < 0)
+    return -1;
+  if (append_bitmap(buf, size, &nc,
+			  handle->cpus[taskid]) < 0)
+    return -1;
 
 #if DEBUG >= 1
-  fprintf(OUT_STREAM, "mapping_ptask: task=%d size=%lu nc=%d\n",
-	  taskid, size, nc);
+  PRINT("mapping_ptask: task=%d size=%zu nc=%zu\n",
+	taskid, size, nc);
 #endif
 
-  return nc;
+  /* Guarantee NUL termination if buffer provided */
+  if (size > 0) {
+    if (nc < size)
+      buf[nc] = '\0';
+    else
+      buf[size - 1] = '\0';
+  }
+
+  /* snprintf-style return semantics */
+  if (nc > (size_t)INT_MAX)
+    return INT_MAX;
+
+  return (int)nc;
 }
 
 /*
  * Print the mapping to a string.
  */
-int mpibind_mapping_snprint(char *buf, size_t size,
-                            mpibind_t *handle)
+int mpibind_mapping_snprint(char *buf, size_t size, mpibind_t *handle)
 {
   if (handle == NULL)
     return -1;
 
-  int i, nc=0;
+  int n;
+  size_t nc = 0;
 
-  for (i=0; i<handle->ntasks; i++) {
-    if (size <= nc) {
+  /* Start with an empty string for safety */
+  if (size > 0)
+    buf[0] = '\0';
+
+  for (int i = 0; i < handle->ntasks; i++) {
+    /* Append the per-task string into the remaining space */
+    n = mpibind_mapping_ptask_snprint(
+				      (nc < size) ? (buf + nc) : NULL,
+				      (nc < size) ? (size - nc) : 0,
+				      handle, i);
+    if (n < 0)
+      return -1;
+    nc += (size_t)n;
+
+    /* Append newline */
+    if (appendf(buf, size, &nc, "\n") < 0)
+      return -1;
+
+    /* If truncated, finalize and stop */
+    if (nc >= size) {
       terminate_str(buf, size);
-      return nc;
+      return (nc > (size_t)INT_MAX) ? INT_MAX : (int)nc;
     }
-    nc += mpibind_mapping_ptask_snprint(buf+nc, size-nc, handle, i);
-
-    if (size <= nc) {
-      terminate_str(buf, size);
-      return nc;
-    }
-    nc += snprintf(buf+nc, size-nc, "\n");
-
-    // snprintf writes the terminating null byte '\0'
-    // A return value of size or more means the output was truncated
-    // Debug:
-    // fprintf(stderr, "mapping: task=%d size=%lu nc=%d\n", i, size, nc);
   }
 
-  return nc;
+  /* Ensure NULL termination */
+  if (size > 0) {
+    if (nc < size)
+      buf[nc] = '\0';
+    else
+      buf[size - 1] = '\0';
+  }
+
+  return (nc > (size_t)INT_MAX) ? INT_MAX : (int)nc;
 }
 
 /*
@@ -898,9 +973,9 @@ int mpibind_set_gpu_ids(mpibind_t *handle, int id_type)
     j = 0;
     hwloc_bitmap_foreach_begin(val, handle->gpus[i]) {
       device_key_snprint(handle->gpus_usr[i][j],
-        UUID_LEN, handle->devs[val], id_type);
+			 UUID_LEN, handle->devs[val], id_type);
       j++;
-	  } hwloc_bitmap_foreach_end();
+    } hwloc_bitmap_foreach_end();
   }
 
 #if VERBOSE >= 2
@@ -930,26 +1005,31 @@ int mpibind_set_gpu_ids(mpibind_t *handle, int id_type)
  */
 int mpibind_set_env_vars(mpibind_t *handle)
 {
-  int i, v, nc, val, end, vendor;
-  char *str;
+  if (handle == NULL)
+    return 1;
+
   const char *vars[] = {
     "OMP_NUM_THREADS",
     "OMP_PLACES",
     "OMP_PROC_BIND",
-    "VISIBLE_DEVICES"
+    "VISIBLE_DEVICES",
+    "FI_PROVIDER",
+    "FI_CXI_DEVICE_NAME"
   };
   int nvars = sizeof(vars) / sizeof(const char *);
-
-  if (handle == NULL)
-    return 1;
 
   /* Initialize/allocate env */
   handle->nvars = nvars;
   handle->env_vars = calloc(nvars, sizeof(mpibind_env_var));
 
-  vendor = get_gpu_vendor_id(handle->devs, handle->ndevs);
+  int gpu_vendor = get_dev_vendor_id(handle->devs, handle->ndevs, DEV_GPU);
+  int nic_vendor = get_dev_vendor_id(handle->devs, handle->ndevs, DEV_NIC);
 
-  for (v=0; v<nvars; v++) {
+  int end;
+  size_t nc;
+  char *str;
+  unsigned int val;
+  for (int v = 0; v < nvars; v++) {
     /* Fill in env_vars */
     handle->env_vars[v].size = handle->ntasks;
     handle->env_vars[v].name = malloc(SHORT_STR_SIZE);
@@ -958,7 +1038,7 @@ int mpibind_set_env_vars(mpibind_t *handle)
     /* Debug */
     //printf("Var: %s\n", env->vars[v].name);
 
-    for (i=0; i<handle->ntasks; i++) {
+    for (int i = 0; i < handle->ntasks; i++) {
       (handle->env_vars[v].values)[i] = malloc(LONG_STR_SIZE);
       str = (handle->env_vars[v].values)[i];
       str[0] = '\0';
@@ -1000,10 +1080,10 @@ int mpibind_set_env_vars(mpibind_t *handle)
 	snprintf(str, LONG_STR_SIZE, "spread");
 
       else if ( strncmp(vars[v], "VISIBLE_DEVICES", 8) == 0 ) {
-	if (vendor == 0x1002)
+	if (gpu_vendor == 0x1002)
 	  snprintf(handle->env_vars[v].name, SHORT_STR_SIZE,
 		   "ROCR_VISIBLE_DEVICES");
-	else if (vendor == 0x10de)
+	else if (gpu_vendor == 0x10de)
 	  snprintf(handle->env_vars[v].name, SHORT_STR_SIZE,
 		   "CUDA_VISIBLE_DEVICES");
 	nc = 0;
@@ -1011,9 +1091,34 @@ int mpibind_set_env_vars(mpibind_t *handle)
            not the mpibind ID (val).
            Todo: When AMD supports UUIDs, use UUIDs instead */
 	hwloc_bitmap_foreach_begin(val, handle->gpus[i]) {
-	  nc += snprintf(str+nc, LONG_STR_SIZE-nc, "%d,",
-			 handle->devs[val]->smi);
+	  appendf(str, LONG_STR_SIZE, &nc, "%d,",
+		  handle->devs[val]->smi);
 	} hwloc_bitmap_foreach_end();
+      }
+
+      /* Providers can be enabled or disabled at run time
+	 using the FI_PROVIDER environment variable. The variable
+	 is set to a comma separated list of providers to include.
+	 If the list begins with the ‘^’ symbol, then the list will be negated.
+	 Example: To enable the udp and tcp providers only,
+	 set: FI_PROVIDER=”udp,tcp” */
+      else if ( strncmp(vars[v], "FI_PROVIDER", 8) == 0 ) {
+	/* Cray */
+	if (nic_vendor == 0x17db)
+	  snprintf(str, LONG_STR_SIZE, "cxi");
+      }
+
+      /* Restrict CXI provider to specific CXI devices.
+	 Format is a comma separated list of CXI devices (e.g. cxi0,cxi1) */
+      else if ( strncmp(vars[v], "FI_CXI_DEVICE_NAME", 8) == 0 ) {
+	/* Cray */
+	if (nic_vendor == 0x17db) {
+	  nc = 0;
+	  hwloc_bitmap_foreach_begin(val, handle->nics[i]) {
+	    appendf(str, LONG_STR_SIZE, &nc, "%s,",
+		    handle->devs[val]->name);
+	  } hwloc_bitmap_foreach_end();
+	}
       }
 
       /* Strip the last comma */
@@ -1026,7 +1131,7 @@ int mpibind_set_env_vars(mpibind_t *handle)
   /* Store the names of the vars in its own array
      so that callers can retrieve them easily */
   handle->names = calloc(nvars, sizeof(char *));
-  for (v=0; v<nvars; v++) {
+  for (int v = 0; v < nvars; v++) {
     handle->names[v] = malloc(SHORT_STR_SIZE);
     sprintf(handle->names[v], "%s", handle->env_vars[v].name);
   }
@@ -1049,13 +1154,11 @@ void mpibind_env_vars_print(mpibind_t *handle)
 char** mpibind_get_env_var_values(mpibind_t *handle,
 				  char *name)
 {
-  int v;
-
   if (handle == NULL)
     return NULL;
 
   /* Always check that the input name is valid */
-  for (v=0; v<handle->nvars; v++)
+  for (int v = 0; v < handle->nvars; v++)
     if (strcmp(handle->env_vars[v].name, name) == 0)
       return handle->env_vars[v].values;
 
@@ -1073,6 +1176,7 @@ char** mpibind_get_env_var_names(mpibind_t *handle, int *count)
   return handle->names;
 }
 
+// Todo: Change name to mpibind_set_cpu_affinity
 int mpibind_apply(mpibind_t *handle, int taskid)
 {
   int rc = -1;

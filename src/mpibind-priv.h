@@ -26,6 +26,7 @@
 
 #define PRINT(...) fprintf(stderr, __VA_ARGS__)
 
+
 static
 const char usage_str[] = "\n"
   "Automatically map tasks/threads/kernels to heterogeneous systems\n"
@@ -101,6 +102,7 @@ struct mpibind_t {
   int *nthreads;
   hwloc_bitmap_t *cpus;
   hwloc_bitmap_t *gpus;
+  hwloc_bitmap_t *nics;
   char ***gpus_usr;
   int **cpus_usr;
 
