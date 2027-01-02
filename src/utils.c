@@ -137,101 +137,6 @@ int mpibind_parse_restrict_ids(char *restr, int len)
 }
 
 /*
- * Parse mpibind plugin options
- *
- * Return NULL when option is valid,
- * otherwise a string with error message.
- */
-char* mpibind_parse_option(const char *opt,
-			   int *debug,
-			   int *gpu,
-			   int *greedy,
-			   int *master,
-			   int *omp_places,
-			   int *omp_proc_bind,
-			   int *smt,
-			   int *turn_on,
-			   int *verbose,
-			   int *visdevs)
-{
-  int rc = 0;
-
-  if (strcmp(opt, "debug") == 0) {
-    *debug = 1;
-  }
-  else if (strncmp(opt, "gpu", 3) == 0) {
-    *gpu = 1;
-    /* Parse options if any */
-    sscanf(opt+3, ":%d", gpu);
-    if (*gpu < 0 || *gpu > 1)
-      rc = 2;
-  }
-  else if (strncmp(opt, "greedy", 6) == 0) {
-    *greedy = 1;
-    /* Parse options if any */
-    sscanf(opt+6, ":%d", greedy);
-    if (*greedy < 0 || *greedy > 1)
-      rc = 2;
-  }
-  else if (strncmp(opt, "h", 1) == 0) {
-    rc = 1;
-  }
-  else if (strncmp(opt, "master", 6) == 0) {
-    *master = 1;
-    sscanf(opt+6, ":%d", master);
-    if (*master < 0 || *master > 1)
-      rc = 2;
-  }
-  else if (strcmp(opt, "off") == 0) {
-    *turn_on = 0;
-  }
-  else if (strcmp(opt, "omp_places") == 0) {
-    *omp_places = 1;
-  }
-  else if (strcmp(opt, "omp_proc_bind") == 0) {
-    *omp_proc_bind = 1;
-  }
-  else if (strcmp(opt, "on") == 0) {
-    *turn_on = 1;
-  }
-  else if (sscanf(opt, "smt:%d", smt) == 1) {
-    if (*smt <= 0)
-      rc = 2;
-  }
-  else if (strcmp(opt, "verbose") == 0) {
-    *verbose = 1;
-  }
-  else if (strcmp(opt, "visdevs") == 0) {
-    *visdevs = 1;
-  }
-  else if (strncmp(opt, "v", 1) == 0) {
-    *verbose = 1;
-    /* Parse options if any */
-    sscanf(opt+1, ":%d", verbose);
-    if (*verbose < 0)
-      rc = 2;
-  }
-  else {
-    rc = 3;
-  }
-
-  if (rc > 0) {
-    char *str = malloc(sizeof(char) * LONG_STR_SIZE);
-    str[0] = '\0';
-
-    if (rc == 1)
-      snprintf(str, LONG_STR_SIZE, usage_str);
-    else if (rc == 2)
-      snprintf(str, LONG_STR_SIZE, "Invalid option value '%s'", opt);
-    else if (rc == 3)
-      snprintf(str, LONG_STR_SIZE, "Unknown option '%s'", opt);
-
-    return str;
-  } else
-    return NULL;
-}
-
-/*
  * Get the OS PU ids of a set of logical Core ids.
  */
 int mpibind_cores_to_pus(hwloc_topology_t topo, char *cores,
@@ -277,23 +182,182 @@ int mpibind_cores_to_pus(hwloc_topology_t topo, char *cores,
   return 0;
 }
 
-#if 0
-int main(int argc, char *argv[])
+/*
+ * Parse mpibind plugin options
+ *
+ * Return NULL when option is valid,
+ * otherwise a string with error message.
+ */
+char* mpibind_parse_opt(const char *opt, mpibind_opts_t *opts)
 {
-  char str[40];
-  strcpy(str, argv[1]);
+  int rc = 0;
 
-  int rc, turn_on=-1, gpu=-1, smt=-1, greedy=-1, verb=-1, debug=-1;
-  rc = mpibind_parse_option(str, &turn_on, &gpu, &smt, &greedy, &verb, &debug);
+  if (strcmp(opt, "debug") == 0) {
+    opts->debug = 1;
+  }
+  else if (strncmp(opt, "gpu", 3) == 0) {
+    opts->gpu_optim = 1;
+    /* Parse options if any */
+    sscanf(opt+3, ":%d", &(opts->gpu_optim));
+    if (opts->gpu_optim < 0 || opts->gpu_optim > 1)
+      rc = 2;
+  }
+  else if (strncmp(opt, "greedy", 6) == 0) {
+    opts->greedy = 1;
+    /* Parse options if any */
+    sscanf(opt+6, ":%d", &(opts->greedy));
+    if (opts->greedy < 0 || opts->greedy > 1)
+      rc = 2;
+  }
+  else if (strncmp(opt, "h", 1) == 0) {
+    rc = 1;
+  }
+  else if (strncmp(opt, "master", 6) == 0) {
+    opts->master = 1;
+    sscanf(opt+6, ":%d", &(opts->master));
+    if (opts->master < 0 || opts->master > 1)
+      rc = 2;
+  }
+  else if (strcmp(opt, "off") == 0) {
+    opts->turn_on = 0;
+  }
+  else if (strcmp(opt, "omp_places") == 0) {
+    opts->omp_places = 1;
+  }
+  else if (strcmp(opt, "omp_proc_bind") == 0) {
+    opts->omp_proc_bind = 1;
+  }
+  else if (strcmp(opt, "on") == 0) {
+    opts->turn_on = 1;
+  }
+  else if (sscanf(opt, "smt:%d", &(opts->smt)) == 1) {
+    if (opts->smt <= 0)
+      rc = 2;
+  }
+  else if (strcmp(opt, "verbose") == 0) {
+    opts->verbose = 1;
+  }
+  else if (strcmp(opt, "visdevs") == 0) {
+    opts->visible_devices = 1;
+  }
+  else if (strncmp(opt, "v", 1) == 0) {
+    opts->verbose = 1;
+    /* Parse options if any */
+    sscanf(opt+1, ":%d", &(opts->verbose));
+    if (opts->verbose < 0)
+      rc = 2;
+  }
+  else {
+    rc = 3;
+  }
 
-  printf("rc=%d\n turn_on=%d gpu=%d smt=%d greedy=%d verb=%d debug=%d\n",
-	 rc, turn_on, gpu, smt, greedy, verb, debug);
+  if (rc > 0) {
+    char *str = malloc(sizeof(char) * LONG_STR_SIZE);
+    str[0] = '\0';
 
-#if 0
-  int rc = mpibind_get_restrict_ids(str, 40);
-  printf("Out <%s> rc %d\n", str, rc);
-#endif
+    if (rc == 1)
+      snprintf(str, LONG_STR_SIZE, usage_str);
+    else if (rc == 2)
+      snprintf(str, LONG_STR_SIZE, "Invalid option value '%s'", opt);
+    else if (rc == 3)
+      snprintf(str, LONG_STR_SIZE, "Unknown option '%s'", opt);
+
+    return str;
+  } else
+    return NULL;
+}
+
+/*
+ * Centralizes the defaults currently hardcoded in flux_plugin_init()
+ */
+void mpibind_opts_init(mpibind_opts_t *opts)
+{
+  /* When value is -1, use mpibind default value */
+  opts->smt = -1;
+  opts->greedy = -1;
+  opts->gpu_optim = -1;
+  opts->nthreads = 0;
+  opts->verbose = 0;
+  opts->debug = 0;
+  /* master = 0: Stay within flux-given node resources
+     master = 1: mpibind takes all the resources of a node */
+  /* Default is master=0: Overwritting Flux behavior may
+     have unexpected consequences.
+     This option is actually not necessary, because Flux
+     users should use '--exclusive' in their run commands
+     if they want mpibind to apply to all of the resources
+     of a node. But, I'm keeping this option just in case. */
+  opts->master = 0;
+  /* -1 for unset, 0 for off, 1 for on */
+  opts->turn_on = -1;
+  /* By default mpibind sets the environment variables, i.e.,
+     (do not disable setting the variables) */
+  opts->omp_proc_bind = 0;
+  opts->omp_places = 0;
+  opts->visible_devices = 0;
+}
+
+/*
+ * Handles tokenizing comma-separated strings so neither plugin
+ * has to write strtok_r boilerplate
+ */
+char *mpibind_parse_options(const char *optstr, mpibind_opts_t *opts)
+{
+  if (!optstr || !opts)
+    return NULL;
+
+  /* Don't overwrite the original string */
+  char *copy = strdup(optstr);
+  if (!copy)
+    return strdup("Out of memory parsing options");
+
+  char *saveptr = NULL;
+  char *tok = strtok_r(copy, ",", &saveptr);
+  while (tok) {
+    char *err = mpibind_parse_opt(tok, opts);
+    if (err) {
+      free(copy);
+      return err;
+    }
+    tok = strtok_r(NULL, ",", &saveptr);
+  }
+
+  free(copy);
+  return NULL;
+}
+
+/*
+ * Apply parsed plugin options (smt, greedy, gpu_optim)
+ * to an mpibind handle.
+ * Returns 0 on success, non-zero if any libmpibind setter fails.
+ */
+int mpibind_apply_opts(mpibind_t *mph, const mpibind_opts_t *opts)
+{
+  if (opts->smt > 0 && mpibind_set_smt(mph, opts->smt) != 0)
+    return 1;
+  if (opts->greedy >=0 && mpibind_set_greedy(mph, opts->greedy) != 0)
+    return 1;
+  if (opts->gpu_optim >=0 && mpibind_set_gpu_optim(mph, opts->gpu_optim) != 0)
+    return 1;
+  if (opts->nthreads > 0 && mpibind_set_nthreads(mph, opts->nthreads) != 0)
+    return 1;
 
   return 0;
 }
-#endif
+
+/*
+ * Return 1 if the plugin should skip setting 'var_name' per 'opts',
+ * 0 otherwise
+ */
+int mpibind_env_var_skip(const char *var_name, const mpibind_opts_t *opts)
+{
+  if (!var_name || !opts)
+    return 0;
+  if (opts->omp_places && strcmp(var_name, "OMP_PLACES") == 0)
+    return 1;
+  if (opts->omp_proc_bind && strcmp(var_name, "OMP_PROC_BIND") == 0)
+    return 1;
+  if (opts->visible_devices && strstr(var_name, "VISIBLE_DEVICES") != NULL)
+    return 1;
+  return 0;
+}

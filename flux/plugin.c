@@ -11,21 +11,36 @@
  *  flux-shell plugin to implement task binding and affinity using libmpibind.
  *
  *  OPTIONS
- *
- *  {
  *    "on",
  *    "off",
  *    "verbose":int,
  *    "smt":int,
  *    "greedy":int,
- *    "gpu_optim":int,
+ *    "gpu":int,
  *    "master":int
- *  }
+ *
  *
  * Examples:
  *   Disable mpibind plugin: '-o mpibind=off'
  *   Enable SMT2 and verbosity: '-o mpibind=smt:2,verbose:1'
  *   Enable debugging messages: '-o verbose'
+ *
+ *
+ * One can set default values for mpibind
+ * via a lua init file, e.g., mpibind.lua:
+ *
+ * 1. Short syntax (matches -o mpibind=...)
+ * plugin.load {
+ *   file = "/usr/lib64/mpibind/mpibind_flux.so",
+ *   conf = { default = "greedy:0,smt:2" }
+ * }
+ *
+ * 2. Structured JSON keys:
+ * plugin.load {
+ *   file = "/usr/lib64/mpibind/mpibind_flux.so",
+ *   conf = { greedy = 0, smt = 2 }
+ * }
+ *
  *
  *  OPERATION
  *
@@ -73,20 +88,6 @@
 #define MAX_NUMA_DOMAINS 32
 #define PRINT_MAP_BUF_SIZE (1024*5)
 
-/*
- * Structure to pass parameters from flux_plugin_init()
- * to mpibind_shell_init().
- */
-struct usr_opts {
-  int smt;
-  int greedy;
-  int gpu_optim;
-  int verbose;
-  int master;
-  int omp_proc_bind;
-  int omp_places;
-  int visible_devices;
-};
 
 /*
  * Structure to pass parameters from flux_plugin_add_handler()
@@ -94,7 +95,7 @@ struct usr_opts {
  */
 struct handle_and_opts {
   mpibind_t *mph;
-  struct usr_opts *opts;
+  mpibind_opts_t *opts;
 };
 
 /*  Return task id for a shell task
@@ -160,14 +161,8 @@ int mpibind_task_init(flux_plugin_t *p, const char *topic,
   char **env_var_values;
   for (int i = 0; i < nvars; i++) {
     /* Tell mpibind to not set a variable */
-    if ( (!strcmp(env_var_names[i], "OMP_PLACES") &&
-	  hdl->opts->omp_places) ||
-	 (!strcmp(env_var_names[i], "OMP_PROC_BIND") &&
-	  hdl->opts->omp_proc_bind) ||
-	 (strstr(env_var_names[i], "VISIBLE_DEVICES") &&
-	  hdl->opts->visible_devices) )
+    if (mpibind_env_var_skip(env_var_names[i], hdl->opts))
       continue;
-
     env_var_values = mpibind_get_env_var_values(hdl->mph,
 						env_var_names[i]);
     if (env_var_values[taskid]) {
@@ -230,6 +225,123 @@ int mpibind_task(flux_plugin_t *p, const char *topic,
   return 0;
 }
 
+/*
+ * Parse an option string (either JSON object or comma-separated
+ * short syntax) into 'opts'. Sets *pdisabled = 1 if 'off' or
+ * 'on:0' was specified, or 0 if 'on' or 'on:1' was specified;
+ * leaves *pdisabled unchanged otherwise.
+ */
+static
+void parse_mpibind_optstr(const char *optstr, mpibind_opts_t *opts,
+			  int *pdisabled)
+{
+  json_error_t err;
+  json_t *jopts = json_loads(optstr, JSON_DECODE_ANY, &err);
+
+  if (jopts && json_is_object(jopts)) {
+    /* Structured JSON object: e.g. {"smt": 2, "greedy": 0} */
+    json_unpack_ex(jopts, &err, 0,
+		   "{s?i s?i s?i s?i s?i s?i s?i s?i s?i}",
+		   "on", &opts->turn_on,
+		   "smt", &opts->smt,
+		   "greedy", &opts->greedy,
+		   "gpu", &opts->gpu_optim,
+		   "verbose", &opts->verbose,
+		   "master", &opts->master,
+		   "omp_proc_bind", &opts->omp_proc_bind,
+		   "omp_places", &opts->omp_places,
+		   "visible_devices", &opts->visible_devices);
+    if (opts->turn_on != -1)
+      *pdisabled = (opts->turn_on + 1) % 2;
+
+  } else if (strcmp(optstr, "1") != 0 && strcmp(optstr, "true") != 0) {
+    /* Short syntax: strip surrounding JSON quotes if present
+       (e.g., "\"smt:2\"") */
+    char str[LONG_STR_SIZE];
+    size_t len = strlen(optstr);
+
+    if (len >= 2 && optstr[0] == '"' && optstr[len - 1] == '"') {
+      if (len - 2 >= sizeof(str))
+	shell_die(1, "mpibind option string too long");
+      memcpy(str, optstr + 1, len - 2);
+      str[len - 2] = '\0';
+    } else {
+      if (len >= sizeof(str))
+	shell_die(1, "mpibind option string too long");
+      memcpy(str, optstr, len + 1);
+    }
+
+    char *msg = mpibind_parse_options(str, opts);
+    if (msg)
+      shell_die(1, "%s", msg);
+
+    if (opts->turn_on != -1)
+      /* Flip boolean value */
+      *pdisabled = (opts->turn_on + 1) % 2;
+  }
+
+  json_decref(jopts);
+}
+
+/*
+ * No conf, no -o mpibind:
+ *   disabled == 0 -> Enabled (compiled-in defaults).
+ * conf = { default = "off" }, no -o mpibind:
+ *   disabled == 1 -> Disabled.
+ * conf = { default = "off" }, -o mpibind=smt:2:
+ *   opts->turn_on stays -1 -> disabled = 0 -> Enabled with smt:2.
+ * conf = { default = "off" }, -o mpibind=off:
+ *   opts->turn_on becomes 0 -> disabled = 1 -> Disabled.
+ * conf = { default = "smt:2" }, -o mpibind=off:
+ *   opts->turn_on becomes 0 -> disabled = 1 -> Disabled.
+*/
+static
+bool mpibind_getopt(flux_plugin_t *p, flux_shell_t *shell,
+		    mpibind_opts_t *opts)
+{
+  int disabled = 0;
+
+  /* Read flux_plugin_get_conf(p) before checking
+     flux_shell_getopt(shell, "mpibind", ...) */
+
+  /* 1. Apply cluster defaults from plugin.load { conf = ... } */
+  /*    Parse conf; if turn_on == 0, disabled = 1 */
+  const char *conf_str = flux_plugin_get_conf(p);
+  if (conf_str) {
+    json_t *conf = json_loads(conf_str, 0, NULL);
+    const char *def_str = NULL;
+    if (conf && json_unpack(conf, "{s:s}", "default", &def_str) == 0) {
+      if (json_object_size(conf) > 0)
+	shell_debug("cluster defaults: %s", def_str);
+      parse_mpibind_optstr(def_str, opts, &disabled);
+    } else {
+      shell_debug("cluster defaults: %s", conf_str);
+      parse_mpibind_optstr(conf_str, opts, &disabled);
+    }
+    json_decref(conf);
+  }
+
+  /* 2. Apply user jobspec overrides (-o mpibind=...) */
+  char *json_str = NULL;
+  int rc = flux_shell_getopt(shell, "mpibind", &json_str);
+  if (rc < 0)
+    shell_die_errno(1, "flux_shell_getopt");
+  else if (rc > 0 && json_str) {
+    /* Reset turn_on before parsing user options so stale conf state
+       doesn't bleed over, while defaulting user presence to "on" */
+    opts->turn_on = -1;
+    parse_mpibind_optstr(json_str, opts, &disabled);
+
+    /* Unless the user explicitly passed "off" (turn_on == 0),
+       passing -o mpibind=<anything> enables the plugin */
+    disabled = (opts->turn_on == 0) ? 1 : 0;
+    free(json_str);
+  }
+
+  return disabled == 0;
+}
+
+#if 0
 /*
  * Parse mpibind options from the command line
  * either as JSON or a short syntax.
@@ -325,6 +437,7 @@ bool mpibind_getopt(flux_shell_t *shell,
 
   return disabled == 0;
 }
+#endif
 
 /*
  * Free mpibind resources.
@@ -492,7 +605,7 @@ int mpibind_shell_init(flux_plugin_t *p, const char *s,
   char *cores, *gpus;
   hwloc_topology_t topo;
   mpibind_t *mph = NULL;
-  struct usr_opts *opts = data;
+  mpibind_opts_t *opts = data;
   bool restrict_topo = true;
   const char *xml;
   flux_shell_t *shell = flux_plugin_get_shell(p);
@@ -616,12 +729,17 @@ int mpibind_shell_init(flux_plugin_t *p, const char *s,
 		       flux_shell_getenv(shell,
 					 "MPIBIND_RESTRICT_TYPE"));
 
-  if ( mpibind_set_ntasks(mph, ntasks) != 0 ||
-       mpibind_set_topology(mph, topo) != 0 ||
-       (opts->master <= 0 && mpibind_set_restrict_ids(mph, pus) != 0) ||
-       (opts->smt >= 0 && mpibind_set_smt(mph, opts->smt) != 0) ||
-       (opts->greedy >= 0 && mpibind_set_greedy(mph, opts->greedy) != 0) ||
-       (opts->gpu_optim >= 0 && mpibind_set_gpu_optim(mph, opts->gpu_optim) != 0) ) {
+  /* Set core job resources */
+  int rc = mpibind_set_ntasks(mph, ntasks);
+  rc |= mpibind_set_topology(mph, topo);
+  if (opts->master <= 0)
+    rc |= mpibind_set_restrict_ids(mph, pus);
+
+  /* Apply user/cluster mapping options */
+  rc |= mpibind_apply_opts(mph, opts);
+
+  if (rc != 0) {
+    free(pus);
     shell_log_errno("Unable to set mpibind parameters");
     return -1;
   }
@@ -699,20 +817,6 @@ int mpibind_shell_init(flux_plugin_t *p, const char *s,
   return 0;
 }
 
-#if 0
-static
-const struct flux_plugin_handler handlers[] = {
-    { "shell.init", mpibind_shell_init, NULL },
-    { NULL, NULL, NULL },
-};
-
-void flux_plugin_init (flux_plugin_t *p)
-{
-    if (flux_plugin_register (p, PLUGIN_NAME, handlers) < 0)
-        shell_die (1, "failed to register handlers");
-}
-#endif
-
 /*
  * Register the mpibind plugin.
  * Notes:
@@ -735,41 +839,13 @@ void flux_plugin_init(flux_plugin_t *p)
   if ( !shell )
     shell_die_errno(1, "flux_plugin_get_shell");
 
-  struct usr_opts *opts = malloc(sizeof(struct usr_opts));
-  /* mpibind parameters
-     When value is -1, use mpibind default value */
-  opts->smt = -1;
-  opts->greedy = -1;
-  opts->gpu_optim = -1;
-  /* flux plugin parameters */
-  opts->verbose = 0;
-  // master = 0: Stay within flux-given node resources.
-  // master = 1: mpibind takes all the resources of a node.
-  //
-  // Default is master=0: Overwritting Flux behavior may
-  // have unexpected consequences.
-  // This option is actually not necessary, because Flux
-  // users should use '--exclusive' in their run commands
-  // if they want mpibind to apply to all of the resources
-  // of a node. But, I'm keeping this option just in case.
-  opts->master = 0;
-  /* By default mpibind sets the environment variables, i.e.,
-     (do not disable setting the variables) */
-  opts->omp_proc_bind = 0;
-  opts->omp_places = 0;
-  opts->visible_devices = 0;
+  mpibind_opts_t *opts = malloc(sizeof(mpibind_opts_t));
+  mpibind_opts_init(opts);
 
   /* Get mpibind user-specified options */
-  if ( !mpibind_getopt(shell,
-		       &opts->smt,
-		       &opts->greedy,
-		       &opts->gpu_optim,
-		       &opts->verbose,
-		       &opts->master,
-		       &opts->omp_proc_bind,
-		       &opts->omp_places,
-		       &opts->visible_devices) ) {
+  if (!mpibind_getopt(p, shell, opts)) {
     shell_debug("mpibind disabled");
+    free(opts);
     return;
   }
 

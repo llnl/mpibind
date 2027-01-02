@@ -23,6 +23,24 @@ extern "C" {
     MPIBIND_ID_NAME,
   };
 
+  /* Shared plugin options for resource managers (Flux, Slurm, etc.) */
+  typedef struct mpibind_opts {
+    /* libmpibind parameters (-1 = use libmpibind default) */
+    int smt;
+    int greedy;
+    int gpu_optim;
+    int nthreads;
+
+    /* Plugin parameters */
+    int verbose;
+    int debug;
+    int master;
+    int turn_on;          /* -1 = unspecified, 0 = off, 1 = on */
+    int omp_proc_bind;
+    int omp_places;
+    int visible_devices;
+  } mpibind_opts_t;
+
   /* Opaque mpibind handle */
   struct mpibind_t;
   typedef struct mpibind_t mpibind_t;
@@ -168,6 +186,11 @@ extern "C" {
    * Get the number of GPUs in the system/allocation.
    */
   int mpibind_get_num_gpus(mpibind_t *handle);
+
+  /*
+   * Get the number of GPUs in the system/allocation.
+   */
+  int mpibind_get_num_nics(mpibind_t *handle);
 
   /*
    * Return an array with 'ntasks' elements.
@@ -371,6 +394,37 @@ extern "C" {
    * This function should be called after hwloc_topology_init
    */
   int mpibind_load_topology(hwloc_topology_t topo);
+
+  /*
+   * Initialize options struct with default values
+   */
+  void mpibind_opts_init(mpibind_opts_t *opts);
+
+  /*
+   * Parse a single option token (e.g., "smt:2") into opts
+   */
+  char *mpibind_parse_opt(const char *opt, mpibind_opts_t *opts);
+
+  /*
+   * Parse a comma-separated option string
+   * (e.g., "greedy:0,smt:2") into opts
+   */
+  char *mpibind_parse_options(const char *optstr, mpibind_opts_t *opts);
+
+  /*
+   * Apply parsed plugin options (smt, greedy, gpu_optim)
+   * to an mpibind handle.
+   * Returns 0 on success, non-zero if any libmpibind setter fails.
+   */
+  int mpibind_apply_opts(mpibind_t *mph, const mpibind_opts_t *opts);
+
+  /*
+   * Return 1 if the plugin should skip setting 'var_name' per 'opts',
+   * 0 otherwise
+   */
+  int mpibind_env_var_skip(const char *var_name,
+			   const mpibind_opts_t *opts);
+
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -1,3 +1,7 @@
+/******************************************************
+ * Edgar A. Leon
+ * Lawrence Livermore National Laboratory
+ ******************************************************/
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -42,10 +46,34 @@ SPANK_PLUGIN(mpibind, 2);
 #define STR(x) #x
 #define XSTR(x) STR(x)
 #define PRINT(...) fprintf(stderr, __VA_ARGS__)
-#define PRINT_DEBUG(...) if (opt_debug) fprintf(stderr, __VA_ARGS__)
+#define PRINT_DEBUG(...) if (opts.debug) fprintf(stderr, __VA_ARGS__)
 
 #define LONG_STR_SIZE 2048
 #define PRINT_MAP_BUF_SIZE (1024*5)
+
+/*
+ * plugstack.conf examples
+ *
+ * # Disable by default (users can still opt in with
+ * # --mpibind or --mpibind=smt:2)
+ * optional /usr/lib64/mpibind/mpibind_slurm.so default=off
+ *
+ * # Set cluster defaults and allow shared-node jobs
+ * optional /usr/lib64/mpibind/mpibind_slurm.so default=greedy:0,smt:2 exclusive_only=0
+ */
+
+/*
+ * Options precedence:
+ *   Compiled-in defaults (mpibind_opts_init) ->
+ *   plugstack.conf (default=...) ->
+ *   user --mpibind[=...] overrides (user_optarg replay)
+ */
+
+/*
+ * Todo: I don't think the exclusive_only option
+ * is relevant any longer. Need to check and compare
+ * with how S_ALLOC_CORES work
+ */
 
 /*
  * S_ALLOC_CORES can be one of:
@@ -64,25 +92,25 @@ SPANK_PLUGIN(mpibind, 2);
  * Global variables
  ************************************************/
 
-/* mpibind options */
-/* -1 indicates not set by user, i.e., use mpibind defaults */
-static int opt_gpu = -1;
-static int opt_smt = -1;
-/* Enable greedy by default */
-static int opt_greedy = 1;
+static mpibind_opts_t opts;
 
-/* mpibind plugin options */
-static int opt_verbose = 0;
-static int opt_debug = 0;
 static int opt_enable = 1;
-
 /* plugstack.conf: if 'default_off' then 1, else 0 */
 static int opt_conf_disabled = 0;
 /* Only set affinity if this job has exclusive access to this node.
    Set via plugstack.conf: if 'exclusive_only_off' then 0, else 1 */
 static int opt_exclusive_only = 1;
-/* if '--mpibind=on' then 1, elif '--mpibind=off' then 0, else -1 */
-static int opt_user_specified = -1;
+
+/* Save-and-Replay
+   In Slurm's remote context (slurmstepd), SPANK invokes
+   registered option callbacks (parse_user_options) before
+   slurm_spank_user_init(). If parse_conf_options() parses
+   plugstack.conf inside slurm_spank_user_init(), it runs
+   after parse_user_options() and would overwrite any
+   overlapping user flags (like smt or greedy) unless user
+   options are applied second. */
+static int user_opt_seen = 0;
+static char *user_optarg = NULL;
 
 /* mpibind vars */
 static mpibind_t *mph = NULL;
@@ -243,13 +271,13 @@ static
 void print_user_options()
 {
   PRINT("Options: enable=%d "
-	  "conf_disabled=%d user_specified=%d excl_only=%d "
-	  "verbose=%d debug=%d "
-	  "gpu=%d smt=%d greedy=%d\n",
-	  opt_enable,
-	  opt_conf_disabled, opt_user_specified, opt_exclusive_only,
-	  opt_verbose, opt_debug,
-	  opt_gpu, opt_smt, opt_greedy);
+	"conf_disabled=%d user_specified=%d excl_only=%d "
+	"verbose=%d debug=%d "
+	"gpu=%d smt=%d greedy=%d\n",
+	opt_enable,
+	opt_conf_disabled, opts.turn_on, opt_exclusive_only,
+	opts.verbose, opts.debug,
+	opts.gpu_optim, opts.smt, opts.greedy);
 }
 
 /*
@@ -258,72 +286,79 @@ void print_user_options()
 static
 int parse_user_options(int val, const char *arg, int remote)
 {
-  //fprintf(stderr, "mpibind option specified\n");
-  const char delim[] = ",";
+  mpibind_opts_t tmp;
+  mpibind_opts_init(&tmp);
 
-  /* '--mpibind' with no args enables the plugin */
+  user_opt_seen = 1;
+
   if (arg == NULL) {
-    opt_user_specified = 1;
+    /* Keep any existing user_optarg if --mpibind=smt:2 preceded --mpibind */
     return 0;
   }
 
-  /* Don't overwrite the original string */
-  char *str = strdup(arg);
-
-  /* First token */
-  char *token = strtok(str, delim);
-
-  char *msg;
   /* Options not implemented yet */
-  int master=-1, omp_places=-1, omp_proc_bind=-1, visdevs=-1;
+  //int master=-1
 
-  while (token != NULL) {
-    //fprintf(stderr, "%s\n", token);
-    msg = mpibind_parse_option(token,
-			       &opt_debug,
-			       &opt_gpu,
-			       &opt_greedy,
-			       &master,
-			       &omp_places,
-			       &omp_proc_bind,
-			       &opt_smt,
-			       &opt_user_specified,
-			       &opt_verbose,
-			       &visdevs);
-
-    if (msg) {
-      PRINT("%s\n", msg);
-      free(msg);
-      free(str);
-      exit(0);
-    }
-
-    token = strtok(NULL, delim);
+  char *msg = mpibind_parse_options(arg, &tmp);
+  if (msg) {
+    PRINT("%s\n", msg);
+    free(msg);
+    exit(0);
   }
 
-  free(str);
+  if (user_optarg == NULL) {
+    user_optarg = strdup(arg);
+  } else {
+    size_t len = strlen(user_optarg) + 1 + strlen(arg) + 1;
+    char *combined = malloc(len);
+    if (combined) {
+      snprintf(combined, len, "%s,%s", user_optarg, arg);
+      free(user_optarg);
+      user_optarg = combined;
+    }
+  }
 
   return 0;
 }
 
 /*
  * Parse plugstack.conf options.
+ * - Parses default=... into opts (e.g., setting opts.greedy = 0,
+ *   opts.smt = 2, or opt_conf_disabled = 1 if default=off).
+ * - Resets opts.turn_on = -1 afterward so mpibind_is_on()
+ *   knows whether turn_on came from the user's --mpibind flag
+ *   rather than plugstack.conf.
  */
 static
 int parse_conf_options(int argc, char *argv[], int remote)
 {
-  int i;
-
-  for (i=0; i<argc; i++) {
-    //fprintf(stderr, "confopt=%s\n", argv[i]);
-
-    if (strcmp(argv[i], "default_off") == 0)
-      opt_conf_disabled = 1;
-    else if (strcmp(argv[i], "exclusive_only_off") == 0)
-      opt_exclusive_only = 0;
+  for (int i = 0; i < argc; i++) {
+    if (strncmp(argv[i], "default=", 8) == 0) {
+      const char *def_str = argv[i] + 8;
+      char *msg = mpibind_parse_options(def_str, &opts);
+      if (msg) {
+	slurm_error("mpibind: Invalid plugstack.conf default '%s': %s",
+		    def_str, msg);
+	free(msg);
+	return -1;
+      }
+      if (opts.turn_on == 0)
+	opt_conf_disabled = 1;
+      else if (opts.turn_on == 1)
+	opt_conf_disabled = 0;
+      /* Reset turn_on so user CLI options start clean */
+      opts.turn_on = -1;
+    }
+    else if (strncmp(argv[i], "exclusive_only=", 15) == 0) {
+      int val = -1;
+      if (sscanf(argv[i] + 15, "%d", &val) != 1 || (val != 0 && val != 1)) {
+	slurm_error("mpibind: Invalid plugstack.conf argument %s", argv[i]);
+	return -1;
+      }
+      opt_exclusive_only = val;
+    }
     else {
-      PRINT("mpibind: Invalid plugstack.conf argument %s\n",
-	      argv[i]);
+      slurm_error("mpibind: Invalid plugstack.conf argument %s", argv[i]);
       return -1;
     }
   }
@@ -519,8 +554,8 @@ static
 int mpibind_is_on(int exclusive)
 {
   /* User specifying on or off has the highest priority */
-  if (opt_user_specified > -1)
-    return opt_user_specified;
+  if (opts.turn_on > -1)
+    return opts.turn_on;
 
   /* User did not specify to turn it on or off */
   /* And plugstack config turned it off */
@@ -544,6 +579,9 @@ static
 int clean_up(mpibind_t *mph, hwloc_topology_t topo)
 {
   int rc=0;
+
+  free(user_optarg);
+  user_optarg = NULL;
 
   if ((rc=mpibind_finalize(mph)) != 0)
     PRINT("mpibind: mpibind_finalize failed\n");
@@ -617,11 +655,31 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
   if (!spank_remote(sp))
     return ESPANK_SUCCESS;
 
+  mpibind_opts_init(&opts);
+
   /* I could do this in slurm_spank_init, but can't
      print to the console there if there's an error */
+
+  /* 1. Apply cluster defaults from plugstack.conf */
   if (parse_conf_options(ac, argv, spank_remote(sp)) < 0) {
     opt_enable = 0;
     return ESPANK_ERROR;
+  }
+
+  /* 2. Apply user --mpibind[=...] overrides on top of cluster defaults */
+  if (user_opt_seen) {
+    if (user_optarg != NULL) {
+      char *msg = mpibind_parse_options(user_optarg, &opts);
+      if (msg) {
+	slurm_error("mpibind: %s", msg);
+	free(msg);
+	opt_enable = 0;
+	return ESPANK_ERROR;
+      }
+    }
+    /* Unless the user explicitly passed "off" (turn_on == 0),
+       passing --mpibind[=<anything>] enables the plugin */
+    opts.turn_on = (opts.turn_on == 0) ? 0 : 1;
   }
 
   /* Disable mpibind in salloc/sbatch commands */
@@ -646,7 +704,11 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
   uint32_t nnodes = get_nnodes(sp);
   sprintf(header, "Node %d/%d", nodeid, nnodes);
 
-  if (nodeid == 0 && opt_debug) {
+  if (nodeid == 0 && opts.debug) {
+    /* Log plugstack.conf arguments now that opts.debug is finalized */
+    for (int i = 0; i < ac; i++)
+      PRINT("mpibind: plugstack.conf arg: %s\n", argv[i]);
+
     print_spank_items(sp);
     print_user_options();
   }
@@ -659,7 +721,7 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
   }
 
   uint32_t ntasks = get_local_ntasks(sp);
-  int nthreads = get_omp_num_threads(sp);
+  opts.nthreads = get_omp_num_threads(sp);
 
   /*
    * Set the topology
@@ -741,26 +803,29 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
     return ESPANK_ERROR;
   }
 
-  /* Set mpibind input parameters */
-  if ( mpibind_set_ntasks(mph, ntasks) != 0 ||
-       (nthreads > 0 && mpibind_set_nthreads(mph, nthreads) != 0) ||
-       (opt_smt > 0 && mpibind_set_smt(mph, opt_smt) != 0) ||
-       (opt_greedy >= 0 && mpibind_set_greedy(mph, opt_greedy) != 0) ||
-       (opt_gpu >= 0 && mpibind_set_gpu_optim(mph, opt_gpu) != 0) ||
-       (restr_type >= 0 && mpibind_set_restrict_type(mph, restr_type) != 0) ||
-       (restr_str[0] && mpibind_set_restrict_ids(mph, restr_str) != 0) ) {
+  /* Set mpibind input parameters.
+     Set core job resources and environment restrictions */
+  int rc = mpibind_set_ntasks(mph, ntasks);
+  rc |= mpibind_set_topology(mph, topo);
+  if (restr_type >= 0)
+    rc |= mpibind_set_restrict_type(mph, restr_type);
+  if (restr_str[0] != '\0')
+    rc |= mpibind_set_restrict_ids(mph, restr_str);
+
+  /* Apply user/cluster mapping options */
+  rc |= mpibind_apply_opts(mph, &opts);
+
+  if (rc != 0) {
     opt_enable = 0;
     slurm_error("mpibind: Unable to set input parameters");
     return ESPANK_ERROR;
   }
 
-  mpibind_set_topology(mph, topo);
-
   PRINT_DEBUG("%s: ntasks=%d nthreads=%d greedy=%d gpu=%d "
 	      "topo=%p exclusive=%d restr_type=%d restr_ids=%s\n",
 	      header,
 	      mpibind_get_ntasks(mph),
-	      nthreads,
+	      opts.nthreads,
 	      mpibind_get_greedy(mph),
 	      mpibind_get_gpu_optim(mph),
 	      mpibind_get_topology(mph),
@@ -784,7 +849,7 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
     return ESPANK_ERROR;
   }
 
-  if (opt_verbose) {
+  if (opts.verbose) {
     char buf[PRINT_MAP_BUF_SIZE];
     int ngpus = mpibind_get_num_gpus(mph);
 
@@ -796,7 +861,7 @@ int slurm_spank_user_init(spank_t sp, int ac, char *argv[])
     // This call had an issue with buffer overrun. Now fixed!
     mpibind_mapping_snprint(buf, PRINT_MAP_BUF_SIZE, mph);
 
-    if (nodeid == 0 || opt_verbose > 1) {
+    if (nodeid == 0 || opts.verbose > 1) {
       PRINT("mpibind: %d GPUs on this node\n", ngpus);
       PRINT("%s", buf);
     }
@@ -837,11 +902,13 @@ int slurm_spank_task_init(spank_t sp, int ac, char *argv[])
   char **env_var_names = mpibind_get_env_var_names(mph, &nvars);
 
   for (i=0; i<nvars; i++) {
+    if (mpibind_env_var_skip(env_var_names[i], &opts))
+      continue;
+
     env_var_values = mpibind_get_env_var_values(mph, env_var_names[i]);
     if (env_var_values[taskid]) {
       //      fprintf(stderr, "%s: setting %s=%s\n", header,
       //	      env_var_names[i], env_var_values[taskid]);
-
       if (spank_setenv(sp, env_var_names[i], env_var_values[taskid], 1)
 	  != ESPANK_SUCCESS) {
 	slurm_error("mpibind: Failed to set %s in environment\n",
